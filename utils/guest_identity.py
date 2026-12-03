@@ -8,7 +8,7 @@ COOKIE_NAME = "svedosguestid"
 COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
 
 
-def get_secret(name):
+def get_secret(name): 
     try:
         import streamlit as st
 
