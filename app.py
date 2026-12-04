@@ -1,3 +1,4 @@
+import logging
 import random
 import math
 import tempfile
@@ -11,27 +12,30 @@ import extra_streamlit_components as stx
 from utils.config import (
     AUDIO_FACTS,
     INVALID_AUDIO_TYPE_MESSAGE,
-    MAX_CHAT_MESSAGE_CHARS,
     MAX_UPLOAD_SIZE_BYTES,
-    get_message_limit,
-    MESSAGE_LIMIT_MESSAGE,
-    MESSAGE_TOO_LONG_MESSAGE,
-    RATE_LIMIT_MESSAGE,
     SUPPORTED_AUDIO_EXTENSIONS,
     UPLOAD_TOO_LARGE_MESSAGE,
 )
 from utils.aiutils import (
     AIRequestError,
+    format_all_metrics_response,
     get_consolidation_prompt,
     get_strict_prompt,
+    history_before_pending_question,
     request_ai_response,
+    should_format_metrics_locally,
 )
 from utils.audioutils import (
+    ANALYSIS_ALGORITHM_VERSION,
     analyzestems,
     analyze_audio_file,
+    cached_audio_sha256,
     compare_spectra,
     get_genre_reference_delta,
+    is_sha256,
+    remember_audio_sha256,
 )
+from utils.dsp_context import build_structured_analysis_metrics
 from utils.session_store import (
     allow_ai_request,
     load_shared_session,
@@ -55,6 +59,20 @@ from utils.storage import (
     save_audio_upload,
     validate_backend_ready,
 )
+from utils.timing import record_timing_event, timed, timed_stage
+from utils.pending_ai import (
+    begin_pending_ai_request,
+    complete_pending_ai_request,
+    fail_pending_ai_request,
+    queue_ai_request as enqueue_ai_request,
+    queue_chat_request as enqueue_chat_request,
+    restore_pending_ai_request,
+    resume_queued_ai_request,
+)
+from utils.onboarding_lifecycle import (
+    begin_onboarding_action,
+    finish_onboarding_action,
+)
 from views.chat import render_chat
 from views.graph import render_graph
 from views.onboarding import render_onboarding
@@ -62,6 +80,7 @@ from views.settings import render_settings
 from views.sidebar import render_sidebar
 
 
+logger = logging.getLogger(__name__)
 st.set_page_config(page_title="Svedos", layout="wide")
 
 SESSION_DEFAULTS = {
@@ -91,6 +110,7 @@ SESSION_DEFAULTS = {
     "pendingai_request": False,
     "pendingai_payload": None,
     "pendingai_error": None,
+    "onboarding_action": None,
     "chat_upload_generation": 0,
     "sessionto_manage": None,
     "session_delete_confirmation_id": None,
@@ -107,6 +127,7 @@ SESSION_DEFAULTS = {
     "context_summary_message_count": 0,
     "last_ai_metadata": None,
     "audio_runtime_cache": {},
+    "audio_hash_cache": {},
     "audio_temp_dir": None,
 }
 _COOKIE_MANAGER_LOADING = {"__svedos_cookie_manager_loading__": True}
@@ -129,7 +150,9 @@ except RuntimeError as error:
     st.error(str(error))
     st.stop()
 
-if not st.session_state.user_id:
+
+@timed("identity_restore")
+def _restore_guest_identity():
     try:
         guest_secret = get_guest_cookie_secret()
     except RuntimeError as error:
@@ -171,6 +194,10 @@ if not st.session_state.user_id:
         )
     st.session_state.user_id = guest_id
 
+
+if not st.session_state.user_id:
+    _restore_guest_identity()
+
 st.markdown(
     """
     <style>
@@ -205,20 +232,23 @@ def _json_safe(value):
     return value
 
 
-def _analysis_snapshot(audio_data, stem_data):
+def _analysis_snapshot(audio_data, stem_data, source_files):
     fields = (
+        "absolute_spectrum",
         "analysis_context",
         "request_str",
         "bands_str",
         "dynamics_str",
         "loudness",
         "max_short_term_lufs",
+        "rms_dbfs",
         "true_peak_db",
         "max_peak_db",
         "phase_correlation",
         "spectralcentroid",
         "crest_factor",
         "stereo_width_pct",
+        "stereo_width_db",
         "plr",
         "short_term_lufs_variance",
         "top_peaks",
@@ -231,9 +261,92 @@ def _analysis_snapshot(audio_data, stem_data):
         for key in fields
         if key in audio_data
     }
+    snapshot["analysis_algorithm_version"] = ANALYSIS_ALGORITHM_VERSION
+    snapshot["analysis_mode"] = st.session_state.analysis_mode
+    snapshot["analysis_segments"] = _json_safe(analysis_segments())
+    snapshot["source_files"] = source_files
     if stem_data:
         snapshot["stems"] = _json_safe(stem_data)
     return snapshot
+
+
+def _remember_audio_hash(path, object_key, digest):
+    cache_key = object_key or str(Path(path).resolve())
+    remember_audio_sha256(
+        path,
+        st.session_state.audio_hash_cache,
+        cache_key,
+        digest,
+    )
+
+
+def _cached_audio_hash(path, object_key, metadata):
+    cache_key = object_key or str(Path(path).resolve())
+    persisted_digest = metadata.get("sha256")
+    digest = cached_audio_sha256(
+        path,
+        st.session_state.audio_hash_cache,
+        cache_key,
+        persisted_digest,
+    )
+    if not is_sha256(persisted_digest):
+        metadata["sha256"] = digest
+    return digest
+
+
+@timed("file_context_and_hash")
+def _current_source_files():
+    if st.session_state.analysis_mode == "stems":
+        sources = (
+            ("beat", "beat_path", st.session_state.beat_path),
+            ("vocal", "vocal_path", st.session_state.vocal_path),
+        )
+    else:
+        sources = (("master", "track_path", st.session_state.file_path),)
+
+    source_files = {}
+    for role, field, path in sources:
+        if not path or not Path(path).is_file():
+            raise ValueError(f"Файл «{role}» для анализа не найден.")
+        object_key = st.session_state.file_refs.get(field)
+        metadata = next(
+            (
+                item
+                for item in st.session_state.file_metadata
+                if item.get("object_key") == object_key
+                and item.get("role") == ("track" if role == "master" else role)
+            ),
+            {},
+        )
+        try:
+            digest = _cached_audio_hash(path, object_key, metadata)
+        except OSError as error:
+            raise ValueError(
+                f"Не удалось проверить файл «{role}» перед анализом."
+            ) from error
+        source_files[role] = {
+            "name": metadata.get("original_name") or Path(path).name,
+            "sha256": digest,
+        }
+    return source_files
+
+
+def _analysis_matches_current_source(snapshot, source_files):
+    return bool(
+        isinstance(snapshot, dict)
+        and snapshot.get("analysis_algorithm_version")
+        == ANALYSIS_ALGORITHM_VERSION
+        and snapshot.get("analysis_mode") == st.session_state.analysis_mode
+        and snapshot.get("analysis_segments") == _json_safe(analysis_segments())
+        and snapshot.get("source_files") == source_files
+        and "spectrum" in snapshot
+        and "absolute_spectrum" in snapshot
+        and "frequencies" in snapshot
+        and (
+            st.session_state.analysis_mode != "stems"
+            or isinstance(snapshot.get("stems"), dict)
+        )
+    )
 
 
 def _audio_temp_directory():
@@ -246,6 +359,7 @@ def _audio_temp_directory():
     return Path(temporary_directory.name)
 
 
+@timed("audio_upload_and_cache")
 def save_versioned_upload(uploaded_file, prefix):
     extension = Path(uploaded_file.name).suffix.lower()
     content_type = str(getattr(uploaded_file, "type", "") or "").lower()
@@ -282,13 +396,20 @@ def save_versioned_upload(uploaded_file, prefix):
             with file_path.open("xb") as audio_file:
                 audio_file.write(file_buffer)
             st.session_state.audio_runtime_cache[object_key] = str(file_path)
+            _remember_audio_hash(
+                file_path,
+                object_key,
+                metadata.get("sha256"),
+            )
             return str(file_path), object_key
+        _remember_audio_hash(object_key, object_key, metadata.get("sha256"))
         return object_key, object_key
     except (AudioStorageError, OSError) as error:
         st.error(f"Не удалось сохранить аудио: {error}")
         st.stop()
 
 
+@timed("session_persist")
 def persist_current_session():
     if st.session_state.get("readonly_mode", False):
         return False
@@ -350,6 +471,7 @@ def persist_current_session():
     return True
 
 
+@timed("audio_materialize")
 def _session_audio_path(session_id, field, object_key, share_token=None):
     if not object_key:
         return None
@@ -362,15 +484,33 @@ def _session_audio_path(session_id, field, object_key, share_token=None):
     )
     cached_path = st.session_state.audio_runtime_cache.get(object_key)
     if cached_path and Path(cached_path).is_file():
-        return cached_path
-    path = materialize_audio(
-        session_id,
-        object_key,
-        _audio_temp_directory(),
-        user_id=None if share_token else user_id,
-        share_token=share_token,
+        path = cached_path
+    else:
+        path = materialize_audio(
+            session_id,
+            object_key,
+            _audio_temp_directory(),
+            user_id=None if share_token else user_id,
+            share_token=share_token,
+        )
+        st.session_state.audio_runtime_cache[object_key] = path
+    metadata = next(
+        (
+            item
+            for item in st.session_state.file_metadata
+            if item.get("object_key") == object_key
+        ),
+        {},
     )
-    st.session_state.audio_runtime_cache[object_key] = path
+    digest = cached_audio_sha256(
+        path,
+        st.session_state.audio_hash_cache,
+        object_key,
+        metadata.get("sha256"),
+        verify_persisted=True,
+    )
+    if not is_sha256(metadata.get("sha256")):
+        metadata["sha256"] = digest
     return path
 
 
@@ -441,8 +581,14 @@ def _restore_session(session, readonly=False, share_token=None):
         st.session_state.pendingai_payload = None
         st.session_state.pendingai_error = None
     st.session_state.view_mode = "chat"
+    if not readonly:
+        restore_pending_ai_request(
+            st.session_state,
+            st.session_state.chat_history,
+        )
 
 
+@timed("session_restore")
 def restore_session_from_url():
     share_token = st.query_params.get("share")
     session_id = st.query_params.get("sessionid")
@@ -457,9 +603,25 @@ def restore_session_from_url():
             st.stop()
         try:
             _restore_session(session, readonly=True, share_token=share_token)
-        except (AudioStorageError, PermissionError, OSError) as error:
+        except (
+            AudioStorageError,
+            PermissionError,
+            OSError,
+            ValueError,
+        ) as error:
             st.error(f"Не удалось открыть аудио сессии: {error}")
             st.stop()
+        return
+
+    if (
+        session_id
+        and not st.session_state.get("readonly_mode", False)
+        and st.session_state.get("session_id") == session_id
+    ):
+        restore_pending_ai_request(
+            st.session_state,
+            st.session_state.chat_history,
+        )
         return
 
     if st.session_state.get("readonly_mode", False):
@@ -477,11 +639,17 @@ def restore_session_from_url():
             st.stop()
         try:
             _restore_session(session)
-        except (AudioStorageError, PermissionError, OSError) as error:
+        except (
+            AudioStorageError,
+            PermissionError,
+            OSError,
+            ValueError,
+        ) as error:
             st.error(f"Не удалось открыть аудио сессии: {error}")
             st.stop()
 
 
+@timed("reference_analysis")
 def get_reference_data():
     reference_path = st.session_state.ref_path
     if not reference_path:
@@ -494,7 +662,20 @@ def get_reference_data():
         persist_current_session()
         return None
     try:
-        return analyze_audio_file(reference_path)
+        reference_key = st.session_state.file_refs.get("reference_path")
+        reference_metadata = next(
+            (
+                item
+                for item in st.session_state.file_metadata
+                if item.get("object_key") == reference_key
+                and item.get("role") == "reference"
+            ),
+            {},
+        )
+        return analyze_audio_file(
+            reference_path,
+            file_sha256=reference_metadata.get("sha256"),
+        )
     except ValueError as error:
         st.warning(
             f"Референс не удалось прочитать; анализ продолжен без него. {error}"
@@ -504,7 +685,26 @@ def get_reference_data():
         return None
 
 
-def analyze_current_source():
+@timed("dsp_analysis_or_cache")
+def analyze_current_source(source_files=None):
+    source_files = source_files or _current_source_files()
+    snapshot = st.session_state.analysis_data
+    if _analysis_matches_current_source(snapshot, source_files):
+        record_timing_event("dsp_cache", "hit")
+        audio_data = {
+            key: value
+            for key, value in snapshot.items()
+            if key not in {
+                "analysis_algorithm_version",
+                "analysis_mode",
+                "analysis_segments",
+                "source_files",
+                "stems",
+            }
+        }
+        return audio_data, snapshot.get("stems")
+
+    record_timing_event("dsp_cache", "miss")
     segments = analysis_segments()
     if st.session_state.analysis_mode == "stems":
         beat_path = st.session_state.beat_path
@@ -517,7 +717,12 @@ def analyze_current_source():
         if not Path(beat_path).is_file() or not Path(vocal_path).is_file():
             raise ValueError("Не найден файл бита или вокала этой сессии.")
 
-        stems = analyzestems(beat_path, vocal_path, segments)
+        stems = analyzestems(
+            beat_path,
+            vocal_path,
+            segments,
+            file_sha256=source_files,
+        )
         beat_data = stems["beat"]
         vocal_data = stems["vocal"]
         segment_analyses = [
@@ -565,7 +770,14 @@ def analyze_current_source():
     track_path = st.session_state.file_path
     if not track_path or not Path(track_path).is_file():
         raise ValueError("Файл мастер-трека этой сессии не найден.")
-    return analyze_audio_file(track_path, segments), None
+    return (
+        analyze_audio_file(
+            track_path,
+            segments,
+            file_sha256=source_files["master"]["sha256"],
+        ),
+        None,
+    )
 
 
 def get_reference_delta(current_audio):
@@ -578,13 +790,33 @@ def get_reference_delta(current_audio):
     if reference_data is None:
         return ""
     comparison = compare_spectra(current_audio, reference_data)
+    reference_path = st.session_state.ref_path
+    reference_key = st.session_state.file_refs.get("reference_path")
+    reference_metadata = next(
+        (
+            item
+            for item in st.session_state.file_metadata
+            if item.get("object_key") == reference_key
+            and item.get("role") == "reference"
+        ),
+        {},
+    )
+    reference_name = (
+        reference_metadata.get("original_name")
+        or Path(reference_path).name
+    )
+    reference_label = (
+        f"Отдельный референс «{reference_name}» "
+        "(не текущий анализируемый материал). "
+    )
     if st.session_state.segments:
         return (
-            "Референс проанализирован целиком, а текущий трек — только по "
+            reference_label
+            + "Референс проанализирован целиком, а текущий трек — только по "
             "выбранным фрагментам. "
             + comparison
         )
-    return comparison
+    return reference_label + comparison
 
 
 def request_analysis(
@@ -594,18 +826,21 @@ def request_analysis(
     reference_delta="",
     stem_data=None,
     new_version=False,
+    source_files=None,
+    request_id=None,
+    session_id=None,
+    request_attempt=1,
+    attached_metrics_snapshot=None,
 ):
+    source_files = source_files or _current_source_files()
     analysis_mode = st.session_state.analysis_mode
     analysis_context = audio_data["analysis_context"]
     if new_version:
         analysis_context = (
             "Я только что загрузил НОВУЮ версию трека после правок. "
-            "Вот новые данные:\n"
-            f"Пики: {audio_data['request_str']}\n"
-            f"Баланс частот: {audio_data['bands_str']}\n"
-            f"Динамика: {audio_data['dynamics_str']}\n"
-            "Используй измерения текущего файла как "
-            "основные, не подменяй их предыдущими значениями из истории и не "
+            "Используй единственный структурированный блок ниже как "
+            "источник актуальных измерений. Не подменяй их предыдущими "
+            "значениями из истории и не "
             "повторяй старые советы без подтверждения новыми данными.\n"
             + analysis_context
         )
@@ -615,44 +850,89 @@ def request_analysis(
             f"{stem_data['analysis_context']}\n"
             f"{stem_data['conflict_str']}"
         )
-    system_prompt, user_prompt = get_strict_prompt(
-        question=question,
-        segments_list=st.session_state.segments,
-        genre_name=st.session_state.genre,
-        request_data=audio_data["request_str"],
-        bands_data=audio_data["bands_str"],
-        dynamics_data=audio_data["dynamics_str"],
-        analysis_context=analysis_context,
-        reference_delta=reference_delta,
-        analysis_mode=analysis_mode,
-        stem_data=stem_context,
-        segment_data=audio_data.get("segment_analyses"),
-        genre_delta=get_genre_reference_delta(audio_data, st.session_state.genre),
-        vibe_description=st.session_state.vibe_description,
-    )
+    with timed_stage("llm_prompt_prepare"):
+        structured_metrics = build_structured_analysis_metrics(
+            audio_data,
+            stem_data,
+            source_files,
+            analysis_mode,
+            ANALYSIS_ALGORITHM_VERSION,
+        )
+        context_diagnostics = {}
+        system_prompt, user_prompt = get_strict_prompt(
+            question=question,
+            genre_name=st.session_state.genre,
+            analysis_context=analysis_context,
+            reference_delta=reference_delta,
+            analysis_mode=analysis_mode,
+            stem_data=stem_context,
+            genre_delta=get_genre_reference_delta(
+                audio_data,
+                st.session_state.genre,
+            ),
+            vibe_description=st.session_state.vibe_description,
+            structured_metrics=structured_metrics,
+            attached_metrics_snapshot=attached_metrics_snapshot,
+            has_prior_assistant=any(
+                message.get("role") == "assistant"
+                for message in (chat_history or [])
+            ),
+            context_diagnostics=context_diagnostics,
+        )
+    context_categories = ["current_file", "dsp_metrics"]
+    if stem_data:
+        context_categories.append("stems")
+    if audio_data.get("segment_analyses"):
+        context_categories.append("segments")
+    if reference_delta and st.session_state.analysis_mode == "master":
+        context_categories.append("reference")
+    if (
+        isinstance(attached_metrics_snapshot, dict)
+        and attached_metrics_snapshot.get("selected_metrics")
+    ):
+        context_categories.append("attached_metrics")
     return _request_ai_with_diagnostics(
         system_prompt,
         user_prompt,
         chat_history,
+        context_categories,
+        request_id,
+        session_id,
+        request_attempt,
+        context_diagnostics,
     )
 
 
-def _request_ai_with_diagnostics(system_prompt, user_prompt, chat_history=None):
+def _request_ai_with_diagnostics(
+    system_prompt,
+    user_prompt,
+    chat_history=None,
+    context_categories=None,
+    request_id=None,
+    session_id=None,
+    request_attempt=1,
+    context_diagnostics=None,
+):
     metadata = st.session_state.get("last_ai_metadata") or {}
 
     def persist_diagnostics():
-        if not st.session_state.session_id or not metadata:
+        if (
+            not st.session_state.session_id
+            or not metadata
+            or not metadata.get("model")
+        ):
             return
         try:
-            record_ai_usage(
-                st.session_state.user_id,
-                st.session_state.session_id,
-                metadata.get("model"),
-                metadata.get("prompt_tokens"),
-                metadata.get("completion_tokens"),
-                metadata.get("latency_ms", 0),
-                metadata.get("attempts", 1),
-            )
+            with timed_stage("ai_usage_persistence"):
+                record_ai_usage(
+                    st.session_state.user_id,
+                    st.session_state.session_id,
+                    metadata.get("model"),
+                    metadata.get("prompt_tokens"),
+                    metadata.get("completion_tokens"),
+                    metadata.get("latency_ms", 0),
+                    metadata.get("attempts", 1),
+                )
         except RuntimeError as error:
             st.warning(
                 "Ответ получен, но диагностические данные AI не сохранены: "
@@ -660,7 +940,16 @@ def _request_ai_with_diagnostics(system_prompt, user_prompt, chat_history=None):
             )
 
     try:
-        answer = request_ai_response(system_prompt, user_prompt, chat_history)
+        answer = request_ai_response(
+            system_prompt,
+            user_prompt,
+            chat_history,
+            context_categories=context_categories,
+            request_id=request_id,
+            session_id=session_id,
+            request_attempt=request_attempt,
+            context_diagnostics=context_diagnostics,
+        )
     except AIRequestError:
         metadata = st.session_state.get("last_ai_metadata") or {}
         persist_diagnostics()
@@ -673,17 +962,40 @@ def _request_ai_with_diagnostics(system_prompt, user_prompt, chat_history=None):
 def process_pending_ai_request(payload):
     if st.session_state.get("readonly_mode", False):
         raise ValueError("Опубликованная сессия доступна только для просмотра.")
+    request_id = payload.get("request_id")
+    session_id = payload.get("session_id") or st.session_state.session_id
+    request_attempt = payload.get("attempt", 1)
+    logger.info(
+        "AI request lifecycle request_id=%s session_id=%s attempt=%s "
+        "state=processing stage=handler_started kind=%s",
+        request_id,
+        session_id,
+        request_attempt,
+        payload.get("kind"),
+    )
     if payload["kind"] == "consolidation":
         system_prompt, user_prompt = get_consolidation_prompt(
-            st.session_state.genre
+            st.session_state.genre,
+            payload.get("question", ""),
         )
         st.markdown(f"💡 **Факт о звуке:** {random.choice(AUDIO_FACTS)}")
         return _request_ai_with_diagnostics(
             system_prompt,
             user_prompt,
-            st.session_state.chat_history[:-1],
+            st.session_state.chat_history,
+            ["dialog_history"],
+            request_id,
+            session_id,
+            request_attempt,
         )
 
+    logger.info(
+        "AI request lifecycle request_id=%s session_id=%s attempt=%s "
+        "state=processing stage=dsp_lookup_started",
+        request_id,
+        session_id,
+        request_attempt,
+    )
     st.caption("Слушаю ваш трек...")
     previous_track_path = payload.get("previous_track_path")
     if previous_track_path:
@@ -695,8 +1007,39 @@ def process_pending_ai_request(payload):
         st.session_state.old_frequencies = previous_audio["frequencies"]
         persist_current_session()
 
-    st.caption("Считаю частоты...")
-    audio_data, stem_data = analyze_current_source()
+    st.caption("Использую результаты анализа текущего материала...")
+    source_files = _current_source_files()
+    audio_data, stem_data = analyze_current_source(source_files)
+    logger.info(
+        "AI request lifecycle request_id=%s session_id=%s attempt=%s "
+        "state=processing stage=dsp_lookup_complete analysis_mode=%s "
+        "source_roles=%s",
+        request_id,
+        session_id,
+        request_attempt,
+        st.session_state.analysis_mode,
+        sorted(source_files),
+    )
+    if should_format_metrics_locally(payload["question"]):
+        report = format_all_metrics_response(
+            build_structured_analysis_metrics(
+                audio_data,
+                stem_data,
+                source_files,
+                st.session_state.analysis_mode,
+                ANALYSIS_ALGORITHM_VERSION,
+            ),
+            payload["question"],
+        )
+        logger.info(
+            "AI request lifecycle request_id=%s session_id=%s attempt=%s "
+            "state=completed stage=local_dsp_report source_roles=%s",
+            request_id,
+            session_id,
+            request_attempt,
+            sorted(source_files),
+        )
+        return report
     if payload.get("new_version") and previous_track_path:
         previous_peaks = previous_audio.get("top_peaks", [])
         current_peaks = audio_data.get("top_peaks", [])
@@ -717,66 +1060,216 @@ def process_pending_ai_request(payload):
     reference_delta = get_reference_delta(audio_data)
     st.markdown(f"💡 **Факт о звуке:** {random.choice(AUDIO_FACTS)}")
     st.caption("ИИ анализирует трек...")
+    history_for_model = history_before_pending_question(
+        st.session_state.chat_history,
+        payload["question"],
+    )
     return request_analysis(
         payload["question"],
         audio_data,
-        st.session_state.chat_history[:-1],
+        history_for_model,
         reference_delta,
         stem_data,
         payload.get("new_version", False),
+        source_files,
+        request_id,
+        session_id,
+        request_attempt,
+        payload.get("attached_metrics_snapshot"),
     )
 
 
+@timed("chat_submit_queue")
 def queue_ai_request(
     question,
     kind,
     previous_track_path=None,
     new_version=False,
+    dsp_context=None,
 ):
-    if st.session_state.get("readonly_mode", False):
-        st.session_state.pendingai_error = (
-            "Опубликованная сессия доступна только для просмотра."
+    if kind == "chat":
+        return enqueue_chat_request(
+            st.session_state,
+            question,
+            persist_current_session,
+            allow_ai_request,
+            st.session_state.user_id,
+            st.context.ip_address,
+            dsp_context,
         )
-        st.session_state.view_mode = "chat"
-        return False
-    if kind == "chat" and len(question) > MAX_CHAT_MESSAGE_CHARS:
-        st.session_state.pendingai_error = MESSAGE_TOO_LONG_MESSAGE
-        st.session_state.view_mode = "chat"
-        return False
-
-    message_count = sum(
-        message["role"] == "user"
-        for message in st.session_state.chat_history
-    )
-    message_limit = get_message_limit()
-    if message_count >= message_limit:
-        st.session_state.pendingai_error = MESSAGE_LIMIT_MESSAGE
-        st.session_state.view_mode = "chat"
-        return False
-
-    if not persist_current_session():
-        return False
-
-    if not allow_ai_request(
+    return enqueue_ai_request(
+        st.session_state,
+        question,
+        kind,
+        persist_current_session,
+        allow_ai_request,
         st.session_state.user_id,
         st.context.ip_address,
-    ):
-        st.session_state.pendingai_error = RATE_LIMIT_MESSAGE
-        st.session_state.view_mode = "chat"
+        previous_track_path,
+        new_version,
+    )
+
+
+def _process_staged_onboarding_action():
+    action = st.session_state.get("onboarding_action")
+    if not isinstance(action, dict):
+        return False
+    result = action.get("result")
+    if not isinstance(result, dict):
         return False
 
-    st.session_state.pendingai_payload = {
-        "kind": kind,
-        "question": question,
-        "previous_track_path": previous_track_path,
-        "new_version": new_version,
-    }
-    st.session_state.pendingai_request = True
-    st.session_state.view_mode = "chat"
-    return True
+    action_id = action["id"]
+    session_id = action["session_id"]
+    action["status"] = "processing"
+    if not action.get("initialized"):
+        st.session_state.session_id = session_id
+        st.session_state.session_created_at = (
+            datetime.now().astimezone().isoformat(timespec="seconds")
+        )
+        st.session_state.attachedmetrics = []
+        st.session_state.genre = result["genre"]
+        st.session_state.vibe_description = result.get("vibe_description", "")
+        st.session_state.session_vibe_input = st.session_state.vibe_description
+        st.session_state.chat_history = []
+        st.session_state.old_spectrum = None
+        st.session_state.old_frequencies = None
+        st.session_state.analysis_data = None
+        st.session_state.file_refs = {}
+        st.session_state.file_metadata = []
+        st.session_state.analysis_mode = result.get(
+            "analysis_mode",
+            st.session_state.get("onboarding_analysis_mode", "master"),
+        )
+        st.session_state.analyzed = True
+        st.session_state.view_mode = "chat"
+        if st.session_state.analysis_mode == "master":
+            track = result["track"]
+            st.session_state.track_name = track.name
+            st.session_state.display_name = track.name
+            st.session_state.beat_path = None
+            st.session_state.vocal_path = None
+            st.session_state.ref_path = None
+            action["question"] = (
+                "Дай мне 3 конкретных совета по сведению этого трека."
+            )
+        else:
+            beat = result["beat"]
+            vocal = result["vocal"]
+            st.session_state.track_name = f"{beat.name} + {vocal.name}"
+            st.session_state.display_name = st.session_state.track_name
+            st.session_state.file_path = ""
+            st.session_state.ref_path = None
+            action["question"] = (
+                "Проанализируй стемы бита и вокала, найди возможные конфликты "
+                "и дай конкретные советы, как освободить место для голоса."
+            )
+        if st.session_state.vibe_description:
+            action["question"] += (
+                f"\nМои мысли о треке: {st.session_state.vibe_description}"
+            )
+        action["initialized"] = True
+        logger.info(
+            "Onboarding lifecycle event=session_created action_id=%s "
+            "session_id=%s",
+            action_id,
+            session_id,
+        )
+        logger.info(
+            "Onboarding lifecycle event=session_activated action_id=%s "
+            "session_id=%s",
+            action_id,
+            session_id,
+        )
+
+    question = action["question"]
+    if not action.get("preview_rendered"):
+        logger.info(
+            "Onboarding lifecycle event=chatnavigationrequested "
+            "action_id=%s session_id=%s",
+            action_id,
+            session_id,
+        )
+        st.subheader(f"💬 ИИ-Наставник (Жанр: {st.session_state.genre})")
+        with st.chat_message("user"):
+            st.write(question)
+        st.info("Открываю чат и сохраняю аудио для анализа…")
+        action["preview_rendered"] = True
+        logger.info(
+            "Onboarding lifecycle event=chat_rendered action_id=%s "
+            "session_id=%s stage=upload_pending",
+            action_id,
+            session_id,
+        )
+
+    if st.session_state.analysis_mode == "master":
+        track = result["track"]
+        if not st.session_state.file_refs.get("track_path"):
+            (
+                st.session_state.file_path,
+                st.session_state.file_refs["track_path"],
+            ) = save_versioned_upload(track, "track")
+        reference = result.get("reference")
+        if reference is not None and not st.session_state.file_refs.get(
+            "reference_path"
+        ):
+            (
+                st.session_state.ref_path,
+                st.session_state.file_refs["reference_path"],
+            ) = save_versioned_upload(reference, "reference")
+        elif reference is None:
+            st.session_state.ref_path = None
+    else:
+        beat = result["beat"]
+        vocal = result["vocal"]
+        if not st.session_state.file_refs.get("beat_path"):
+            (
+                st.session_state.beat_path,
+                st.session_state.file_refs["beat_path"],
+            ) = save_versioned_upload(beat, "beat")
+        if not st.session_state.file_refs.get("vocal_path"):
+            (
+                st.session_state.vocal_path,
+                st.session_state.file_refs["vocal_path"],
+            ) = save_versioned_upload(vocal, "vocal")
+        st.session_state.file_path = st.session_state.beat_path
+        st.session_state.file_refs["track_path"] = (
+            st.session_state.file_refs["beat_path"]
+        )
+
+    pending = st.session_state.get("pendingai_payload")
+    already_queued = (
+        isinstance(pending, dict)
+        and pending.get("session_id") == session_id
+    )
+    queued = already_queued or queue_ai_request(question, "initial")
+    finish_onboarding_action(st.session_state, action_id, queued)
+    if queued:
+        action["result"] = None
+        logger.info(
+            "Onboarding lifecycle event=chat_rendered action_id=%s "
+            "session_id=%s stage=generation_pending",
+            action_id,
+            session_id,
+        )
+    else:
+        logger.error(
+            "Onboarding lifecycle event=onboarding_failed action_id=%s "
+            "session_id=%s error_category=%s",
+            action_id,
+            session_id,
+            (
+                st.session_state.pendingai_payload.get("error_category")
+                if isinstance(st.session_state.get("pendingai_payload"), dict)
+                else "queue_rejected"
+            ),
+        )
+    return queued
 
 
-if st.session_state.get("session_save_pending", False):
+if (
+    st.session_state.get("session_save_pending", False)
+    and not st.session_state.get("analyzed", False)
+):
     st.error(
         "Сессия или метаданные аудио ещё не сохранены. "
         "Проверьте доступность хранилища и повторите попытку. "
@@ -791,97 +1284,92 @@ if st.session_state.get("session_save_pending", False):
         if persist_current_session():
             st.rerun()
     st.stop()
+elif st.session_state.get("session_save_pending", False):
+    st.error(
+        "Сессия ещё не сохранена. Запрос не будет отправлен, пока "
+        "сохранение не завершится."
+        + (
+            f"\n\n{st.session_state.get('session_save_error')}"
+            if st.session_state.get("session_save_error")
+            else ""
+        )
+    )
+    if st.button(
+        "Повторить сохранение и продолжить",
+        key="retry_active_session_save",
+        type="primary",
+    ):
+        if persist_current_session():
+            resume_queued_ai_request(
+                st.session_state,
+                st.session_state.chat_history,
+            )
+            st.rerun()
 
 
 restore_session_from_url()
 if st.session_state.get("readonly_mode", False):
     st.warning("Опубликованная сессия · Только просмотр")
-render_sidebar()
 
 
-if not st.session_state.analyzed:
+onboarding_action = st.session_state.get("onboarding_action")
+if (
+    isinstance(onboarding_action, dict)
+    and onboarding_action.get("status") in {"preparing", "processing"}
+):
+    _process_staged_onboarding_action()
+    st.rerun()
+elif not st.session_state.analyzed:
     onboarding_result = render_onboarding(st.session_state.segments)
     if onboarding_result:
-        st.session_state.session_id = str(uuid4())
-        st.session_state.session_created_at = (
-            datetime.now().astimezone().isoformat(timespec="seconds")
+        action_id, session_id, is_new_action = begin_onboarding_action(
+            st.session_state,
+            onboarding_result=onboarding_result,
         )
-        st.session_state.attachedmetrics = []
-        st.session_state.genre = onboarding_result["genre"]
-        st.session_state.vibe_description = onboarding_result.get(
-            "vibe_description",
-            "",
+        logger.info(
+            "Onboarding lifecycle event=onboarding_clicked action_id=%s "
+            "session_id=%s resumed=%s",
+            action_id,
+            session_id,
+            not is_new_action,
         )
-        st.session_state.session_vibe_input = st.session_state.vibe_description
-        st.session_state.chat_history = []
-        st.session_state.old_spectrum = None
-        st.session_state.old_frequencies = None
-        st.session_state.analysis_data = None
-        st.session_state.file_refs = {}
-        st.session_state.file_metadata = []
-        st.session_state.analysis_mode = onboarding_result.get(
-            "analysis_mode",
-            st.session_state.get("onboarding_analysis_mode", "master"),
-        )
-        if st.session_state.analysis_mode == "master":
-            track = onboarding_result["track"]
-            st.session_state.track_name = track.name
-            st.session_state.display_name = track.name
-            (
-                st.session_state.file_path,
-                st.session_state.file_refs["track_path"],
-            ) = save_versioned_upload(track, "track")
-            st.session_state.beat_path = None
-            st.session_state.vocal_path = None
-            reference = onboarding_result["reference"]
-            if reference is not None:
-                (
-                    st.session_state.ref_path,
-                    st.session_state.file_refs["reference_path"],
-                ) = save_versioned_upload(reference, "reference")
-            else:
-                st.session_state.ref_path = None
-            initial_question = "Дай мне 3 конкретных совета по сведению этого трека."
-        else:
-            beat = onboarding_result["beat"]
-            vocal = onboarding_result["vocal"]
-            (
-                st.session_state.beat_path,
-                st.session_state.file_refs["beat_path"],
-            ) = save_versioned_upload(beat, "beat")
-            (
-                st.session_state.vocal_path,
-                st.session_state.file_refs["vocal_path"],
-            ) = save_versioned_upload(vocal, "vocal")
-            st.session_state.file_path = st.session_state.beat_path
-            st.session_state.file_refs["track_path"] = (
-                st.session_state.file_refs["beat_path"]
+        if not is_new_action:
+            logger.info(
+                "Onboarding lifecycle event=duplicate_click_ignored "
+                "action_id=%s session_id=%s",
+                action_id,
+                session_id,
             )
-            st.session_state.track_name = f"{beat.name} + {vocal.name}"
-            st.session_state.display_name = st.session_state.track_name
-            st.session_state.ref_path = None
-            initial_question = (
-                "Проанализируй стемы бита и вокала, найди возможные конфликты "
-                "и дай конкретные советы, как освободить место для голоса."
-            )
-        st.session_state.analyzed = True
-        initial_question = (
-            f"{initial_question}\nМои мысли о треке: "
-            f"{st.session_state.vibe_description}"
-            if st.session_state.vibe_description
-            else initial_question
-        )
-        queue_ai_request(
-            initial_question,
-            "initial",
-        )
+        _process_staged_onboarding_action()
         st.rerun()
+    render_sidebar()
 else:
+    pending_payload = st.session_state.get("pendingai_payload")
+    if (
+        isinstance(pending_payload, dict)
+        and st.session_state.get("view_mode") != "settings"
+    ):
+        render_chat(
+            st.session_state.chat_history,
+            st.session_state.genre,
+            process_pending_ai_request,
+            persist_current_session,
+            session_id=st.session_state.session_id,
+            show_analysis_context=False,
+        )
+        render_sidebar()
+        st.stop()
+
+    render_sidebar()
     try:
-        current_audio, current_stem_data = analyze_current_source()
+        current_source_files = _current_source_files()
+        current_audio, current_stem_data = analyze_current_source(
+            current_source_files
+        )
         reference_audio = get_reference_data()
         analysis_error = None
     except ValueError as error:
+        current_source_files = None
         current_audio = None
         current_stem_data = None
         reference_audio = None
@@ -890,22 +1378,39 @@ else:
     if (
         current_audio is not None
         and not st.session_state.get("readonly_mode", False)
-        and st.session_state.analysis_data is None
+        and not _analysis_matches_current_source(
+            st.session_state.analysis_data,
+            current_source_files,
+        )
     ):
         analysis_snapshot = _analysis_snapshot(
             current_audio,
             current_stem_data,
+            current_source_files,
         )
         try:
-            save_analysis(
-                st.session_state.session_id,
-                st.session_state.user_id,
-                analysis_snapshot,
-            )
+            with timed_stage("dsp_result_persistence"):
+                save_analysis(
+                    st.session_state.session_id,
+                    st.session_state.user_id,
+                    analysis_snapshot,
+                )
         except (RuntimeError, ValueError, OSError) as error:
             st.error(f"Не удалось сохранить результаты анализа: {error}")
             st.stop()
         st.session_state.analysis_data = analysis_snapshot
+
+    current_dsp_context = (
+        build_structured_analysis_metrics(
+            current_audio,
+            current_stem_data,
+            current_source_files,
+            st.session_state.analysis_mode,
+            ANALYSIS_ALGORITHM_VERSION,
+        )
+        if current_audio is not None and current_source_files is not None
+        else None
+    )
 
     col_chat, col_graph = st.columns([1, 1])
 
@@ -1035,7 +1540,6 @@ else:
                     )
                 if new_version_uploaded:
                     st.session_state.analysis_data = None
-                persist_current_session()
                 previous_track_for_graph = (
                     old_track_path
                     if (
@@ -1076,7 +1580,7 @@ else:
                 process_pending_ai_request,
                 persist_current_session,
                 session_id=st.session_state.session_id,
-                user_id=st.session_state.user_id,
+                dsp_context=current_dsp_context,
             )
 
             if chat_result and chat_result["action"] == "settings":
@@ -1084,7 +1588,11 @@ else:
                 st.rerun()
 
             if chat_result and chat_result["action"] == "send":
-                queue_ai_request(chat_result["question"], "chat")
+                queue_ai_request(
+                    chat_result["question"],
+                    "chat",
+                    dsp_context=current_dsp_context,
+                )
                 st.rerun()
 
             if chat_result and chat_result["action"] == "consolidate":

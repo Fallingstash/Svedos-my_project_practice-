@@ -1,7 +1,9 @@
 import io
+import os
 import tempfile
 import unittest
 import wave
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +38,66 @@ def valid_wav_bytes():
 
 
 class AudioUtilityTests(unittest.TestCase):
+    def test_persisted_file_hash_is_reused_and_changed_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mix.wav"
+            path.write_bytes(b"stored audio")
+            stored_digest = "a" * 64
+            cache = {}
+
+            with patch.object(audioutils, "audio_file_sha256") as hash_file:
+                self.assertEqual(
+                    audioutils.cached_audio_sha256(
+                        path,
+                        cache,
+                        "owner/session/file",
+                        stored_digest,
+                    ),
+                    stored_digest,
+                )
+                hash_file.assert_not_called()
+
+            path.write_bytes(b"changed audio")
+            with patch.object(
+                audioutils,
+                "audio_file_sha256",
+                return_value="b" * 64,
+            ) as hash_file:
+                with self.assertRaisesRegex(ValueError, "Файл изменился"):
+                    audioutils.cached_audio_sha256(
+                        path,
+                        cache,
+                        "owner/session/file",
+                        stored_digest,
+                    )
+                hash_file.assert_called_once_with(path)
+
+    def test_file_hash_cache_avoids_rehashing_unchanged_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mix.wav"
+            path.write_bytes(b"audio")
+            cache = {}
+            digest = "d" * 64
+
+            with patch.object(
+                audioutils,
+                "audio_file_sha256",
+                return_value=digest,
+            ) as hash_file:
+                first = audioutils.cached_audio_sha256(
+                    path,
+                    cache,
+                    "owner/session/file",
+                )
+                second = audioutils.cached_audio_sha256(
+                    path,
+                    cache,
+                    "owner/session/file",
+                )
+
+        self.assertEqual((first, second), (digest, digest))
+        hash_file.assert_called_once_with(path)
+
     def test_upload_validation_accepts_wav_and_rejects_bad_content(self):
         valid_file = UploadedFile("mix.wav", "audio/wav", valid_wav_bytes())
         self.assertIsNone(audioutils.validate_audio_upload(valid_file))
@@ -65,6 +127,72 @@ class AudioUtilityTests(unittest.TestCase):
             missing_path = Path(temporary_directory) / "missing-track.wav"
             with self.assertRaisesRegex(ValueError, INVALID_AUDIO_FILE_MESSAGE):
                 audioutils.analyze_audio_file(missing_path)
+
+    def test_analysis_cache_key_uses_content_hash_and_algorithm_version(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "same-size.wav"
+            path.write_bytes(b"first")
+            original_stat = path.stat()
+            with patch.object(
+                audioutils,
+                "_analyze_audio_cached",
+                side_effect=lambda *args: (args[3], args[4]),
+            ):
+                first_result = audioutils.analyze_audio_file(path)
+                path.write_bytes(b"other")
+                os.utime(
+                    path,
+                    ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                )
+                second_result = audioutils.analyze_audio_file(path)
+
+        self.assertNotEqual(first_result[0], second_result[0])
+        self.assertEqual(
+            first_result[1],
+            audioutils.ANALYSIS_ALGORITHM_VERSION,
+        )
+        self.assertEqual(
+            second_result[1],
+            audioutils.ANALYSIS_ALGORITHM_VERSION,
+        )
+
+    def test_same_file_reuses_dsp_but_changed_content_is_reanalyzed(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "same-size.wav"
+            path.write_bytes(b"first")
+            original_stat = path.stat()
+            fake_analysis = {"loudness": -12.0}
+            with patch.object(
+                audioutils.sf,
+                "info",
+                return_value=SimpleNamespace(
+                    frames=1,
+                    channels=1,
+                    duration=1,
+                ),
+            ), patch.object(
+                audioutils.librosa,
+                "load",
+                return_value=(np.zeros(1), 8000),
+            ), patch.object(
+                audioutils,
+                "_analyze_audio",
+                return_value=fake_analysis,
+            ) as analyze:
+                audioutils._analyze_audio_cached.clear()
+                first = audioutils.analyze_audio_file(path)
+                second = audioutils.analyze_audio_file(path)
+                path.write_bytes(b"other")
+                os.utime(
+                    path,
+                    ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                )
+                third = audioutils.analyze_audio_file(path)
+                audioutils._analyze_audio_cached.clear()
+
+        self.assertEqual(first, second)
+        self.assertEqual(third, fake_analysis)
+        self.assertEqual(analyze.call_count, 2)
 
     def test_segments_are_clipped_and_invalid_ranges_are_rejected(self):
         audio = np.zeros(10_000, dtype=float)

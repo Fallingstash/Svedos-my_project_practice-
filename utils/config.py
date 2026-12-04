@@ -62,22 +62,40 @@ def get_server_secret(name):
     return str(value) if value else None
 
 
+def _configured_environment():
+    return get_server_secret("SVEDOS_ENV") or get_server_secret("APP_ENV")
+
+
 def _is_production():
-    environment = (
-        get_server_secret("SVEDOS_ENV")
-        or get_server_secret("APP_ENV")
-        or "development"
-    )
-    return (
-        environment.strip().lower()
-        in {"prod", "production"}
+    environment = _configured_environment()
+    return bool(
+        environment
+        and environment.strip().lower() in {"prod", "production"}
     )
 
 
 def get_storage_backend():
+    environment = _configured_environment()
+    if not environment:
+        raise RuntimeError(
+            "Задайте SVEDOS_ENV=development для локальной работы "
+            "или SVEDOS_ENV=production для production."
+        )
+    normalized_environment = environment.strip().lower()
+    if normalized_environment not in {
+        "dev",
+        "development",
+        "test",
+        "prod",
+        "production",
+    }:
+        raise RuntimeError(
+            "SVEDOS_ENV должен иметь значение development или production."
+        )
+
     configured = get_server_secret("SVEDOSSTORAGEBACKEND")
     if not configured:
-        if _is_production():
+        if normalized_environment in {"prod", "production"}:
             raise RuntimeError(
                 "В production обязательно задайте SVEDOSSTORAGEBACKEND=supabase."
             )

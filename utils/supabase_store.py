@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import secrets
 from datetime import datetime, timezone
 from functools import wraps
@@ -7,6 +8,9 @@ from functools import wraps
 import psycopg
 
 from utils.config import get_server_secret, RATE_LIMIT_SECONDS
+
+
+logger = logging.getLogger(__name__)
 
 
 class SupabaseStoreError(RuntimeError):
@@ -23,6 +27,23 @@ def _translate_database_errors(function):
         try:
             return function(*args, **kwargs)
         except psycopg.Error as error:
+            session_id = kwargs.get("session_id")
+            if session_id is None and len(args) > 1:
+                first_argument = args[1]
+                session_id = (
+                    first_argument.get("id")
+                    if isinstance(first_argument, dict)
+                    else first_argument
+                )
+            logger.error(
+                "Supabase lifecycle event=supabaseoperationfailed "
+                "operation=%s session_id=%s attempt=1 error_type=%s "
+                "sqlstate=%s",
+                function.__name__,
+                session_id,
+                type(error).__name__,
+                getattr(error, "sqlstate", None),
+            )
             raise SupabaseStoreError(
                 "Ошибка запроса к Supabase PostgreSQL."
             ) from error
@@ -50,6 +71,12 @@ class SupabaseStore:
                     autocommit=True,
                 )
             except Exception as error:
+                logger.error(
+                    "Supabase lifecycle event=supabaseoperationfailed "
+                    "operation=connect session_id=None attempt=1 "
+                    "error_type=%s",
+                    type(error).__name__,
+                )
                 raise SupabaseStoreError(
                     "Не удалось подключиться к Supabase PostgreSQL."
                 ) from error
@@ -63,14 +90,23 @@ class SupabaseStore:
         with self.connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT object_key, role, original_name, content_type, byte_size
+                SELECT object_key, role, original_name, content_type, byte_size,
+                       created_at, sha256, processing_status
                 FROM session_files
                 WHERE session_id = %s AND owner_id = %s
                 ORDER BY created_at
                 """,
                 (session_id, owner_id),
             )
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+        files = []
+        for row in rows:
+            file_info = dict(row)
+            created_at = file_info.get("created_at")
+            if hasattr(created_at, "isoformat"):
+                file_info["created_at"] = created_at.isoformat()
+            files.append(file_info)
+        return files
 
     @staticmethod
     def _row_to_session(row, file_metadata=None):
@@ -145,7 +181,7 @@ class SupabaseStore:
                         ) VALUES (
                           %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
                           %s::jsonb,%s::jsonb,%s,%s,%s::jsonb,%s::jsonb,
-                          %s,%s::jsonb
+                          %s,%s
                         )
                         ON CONFLICT (id) DO UPDATE SET
                           track_name = EXCLUDED.track_name,
@@ -187,11 +223,24 @@ class SupabaseStore:
                             """
                             INSERT INTO session_files (
                               session_id, owner_id, object_key, role,
-                              original_name, content_type, byte_size
-                            ) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                              original_name, content_type, byte_size, sha256,
+                              processing_status
+                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                             ON CONFLICT (object_key) DO UPDATE SET
                               content_type = EXCLUDED.content_type,
-                              byte_size = EXCLUDED.byte_size
+                              byte_size = EXCLUDED.byte_size,
+                              sha256 = CASE
+                                WHEN session_files.processing_status = 'analyzed'
+                                THEN session_files.sha256
+                                ELSE COALESCE(
+                                  EXCLUDED.sha256, session_files.sha256
+                                )
+                              END,
+                              processing_status = CASE
+                                WHEN session_files.processing_status = 'analyzed'
+                                THEN 'analyzed'
+                                ELSE EXCLUDED.processing_status
+                              END
                             WHERE session_files.session_id = EXCLUDED.session_id
                               AND session_files.owner_id = EXCLUDED.owner_id
                             RETURNING object_key
@@ -199,7 +248,8 @@ class SupabaseStore:
                             (
                                 session["id"], owner_id, object_key, item["role"],
                                 item["original_name"], item.get("content_type"),
-                                item["byte_size"],
+                                item["byte_size"], item.get("sha256"),
+                                item.get("processing_status", "unknown"),
                             ),
                         )
                         if cursor.fetchone() is None:
@@ -227,15 +277,16 @@ class SupabaseStore:
         )
 
     @_translate_database_errors
-    def list_sessions(self, owner_id):
+    def list_sessions(self, owner_id, limit=50, offset=0):
         with self.connection.cursor() as cursor:
             cursor.execute(
                 """
                 SELECT id, track_name, display_name, genre, created_at,
                        updated_at, chat_history_json
                 FROM sessions WHERE user_id = %s ORDER BY updated_at DESC
+                LIMIT %s OFFSET %s
                 """,
-                (owner_id,),
+                (owner_id, limit, offset),
             )
             rows = cursor.fetchall()
         result = []
@@ -475,21 +526,58 @@ class SupabaseStore:
 
     @_translate_database_errors
     def save_analysis(self, session_id, owner_id, analysis_data):
-        with self.connection.cursor() as cursor:
-            cursor.execute(
-                """
-                UPDATE sessions SET analysis_json = %s::jsonb, updated_at = %s
-                WHERE id = %s AND user_id = %s
-                """,
-                (
-                    json.dumps(analysis_data, ensure_ascii=False),
-                    datetime.now(timezone.utc),
-                    session_id,
-                    owner_id,
-                ),
-            )
-            if cursor.rowcount == 0:
-                raise ValueError("Сессия не найдена.")
+        with self.connection.transaction():
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE sessions SET analysis_json = %s::jsonb,
+                        updated_at = %s
+                    WHERE id = %s AND user_id = %s
+                    RETURNING track_path, beat_path, vocal_path
+                    """,
+                    (
+                        json.dumps(analysis_data, ensure_ascii=False),
+                        datetime.now(timezone.utc),
+                        session_id,
+                        owner_id,
+                    ),
+                )
+                session_paths = cursor.fetchone()
+                if session_paths is None:
+                    raise ValueError("Сессия не найдена.")
+
+                source_fields = {
+                    "master": session_paths["track_path"],
+                    "beat": session_paths["beat_path"],
+                    "vocal": session_paths["vocal_path"],
+                }
+                for role, file_info in analysis_data.get(
+                    "source_files", {}
+                ).items():
+                    object_key = source_fields.get(role)
+                    digest = (
+                        file_info.get("sha256")
+                        if isinstance(file_info, dict)
+                        else None
+                    )
+                    if (
+                        object_key
+                        and isinstance(digest, str)
+                        and len(digest) == 64
+                        and all(
+                            character in "0123456789abcdef"
+                            for character in digest
+                        )
+                    ):
+                        cursor.execute(
+                            """
+                            UPDATE session_files
+                            SET sha256 = %s, processing_status = 'analyzed'
+                            WHERE object_key = %s AND session_id = %s
+                              AND owner_id = %s
+                            """,
+                            (digest, object_key, session_id, owner_id),
+                        )
 
 
 def get_supabase_store():

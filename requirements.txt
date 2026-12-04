@@ -8,7 +8,7 @@ httpx
 pyloudnorm
 openai
 python-dotenv
-streamlit
+streamlit>=1.49
 extra-streamlit-components==0.1.81
 psycopg[binary]
 supabase

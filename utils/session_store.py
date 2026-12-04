@@ -111,10 +111,29 @@ def _connect():
             original_name TEXT NOT NULL,
             content_type TEXT,
             byte_size INTEGER NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            sha256 TEXT,
+            processing_status TEXT NOT NULL DEFAULT 'unknown'
         )
         """
     )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_session_files_owner_session "
+        "ON session_files(owner_id, session_id)"
+    )
+    existing_file_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(session_files)")
+    }
+    for column_name, declaration in (
+        ("sha256", "TEXT"),
+        ("processing_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ):
+        if column_name not in existing_file_columns:
+            connection.execute(
+                f"ALTER TABLE session_files ADD COLUMN "
+                f"{column_name} {declaration}"
+            )
     if "file_metadata_json" in existing_columns:
         legacy_rows = connection.execute(
             """
@@ -289,11 +308,22 @@ def save_session(session, owner_id=None):
                 """
                 INSERT INTO session_files (
                     object_key, session_id, owner_id, role, original_name,
-                    content_type, byte_size, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    content_type, byte_size, created_at, sha256,
+                    processing_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(object_key) DO UPDATE SET
                     content_type = excluded.content_type,
-                    byte_size = excluded.byte_size
+                    byte_size = excluded.byte_size,
+                    sha256 = CASE
+                        WHEN session_files.processing_status = 'analyzed'
+                        THEN session_files.sha256
+                        ELSE COALESCE(excluded.sha256, session_files.sha256)
+                    END,
+                    processing_status = CASE
+                        WHEN session_files.processing_status = 'analyzed'
+                        THEN 'analyzed'
+                        ELSE excluded.processing_status
+                    END
                 WHERE session_files.session_id = excluded.session_id
                   AND session_files.owner_id = excluded.owner_id
                 """,
@@ -306,6 +336,8 @@ def save_session(session, owner_id=None):
                     item.get("content_type"),
                     item["byte_size"],
                     created_at,
+                    item.get("sha256"),
+                    item.get("processing_status", "unknown"),
                 ),
             )
             if connection.execute(
@@ -447,8 +479,12 @@ def save_analysis(session_id, user_id, analysis_data):
             return store.save_analysis(session_id, user_id, analysis_data)
         finally:
             store.close()
-    connection = _connect()
     try:
+        connection = _connect()
+    except sqlite3.Error as error:
+        raise RuntimeError("Не удалось открыть локальную базу сессий.") from error
+    try:
+        connection.execute("BEGIN")
         cursor = connection.execute(
             "UPDATE sessions SET analysis_json = ?, updated_at = ? "
             "WHERE id = ? AND user_id = ?",
@@ -461,31 +497,89 @@ def save_analysis(session_id, user_id, analysis_data):
         )
         if cursor.rowcount == 0:
             raise ValueError("Сессия не найдена.")
+        session_paths = connection.execute(
+            """
+            SELECT track_path, beat_path, vocal_path
+            FROM sessions WHERE id = ? AND user_id = ?
+            """,
+            (session_id, user_id),
+        ).fetchone()
+        source_fields = {
+            "master": session_paths["track_path"],
+            "beat": session_paths["beat_path"],
+            "vocal": session_paths["vocal_path"],
+        }
+        for role, file_info in analysis_data.get("source_files", {}).items():
+            object_key = source_fields.get(role)
+            digest = (
+                file_info.get("sha256")
+                if isinstance(file_info, dict)
+                else None
+            )
+            if (
+                object_key
+                and isinstance(digest, str)
+                and len(digest) == 64
+                and all(character in "0123456789abcdef" for character in digest)
+            ):
+                connection.execute(
+                    """
+                    UPDATE session_files
+                    SET sha256 = ?, processing_status = 'analyzed'
+                    WHERE object_key = ? AND session_id = ? AND owner_id = ?
+                    """,
+                    (digest, object_key, session_id, user_id),
+                )
         connection.commit()
+    except sqlite3.Error as error:
+        connection.rollback()
+        raise RuntimeError(
+            "Не удалось сохранить анализ в локальной базе."
+        ) from error
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
 
-def list_sessions(user_id):
+def list_sessions(user_id, limit=50, offset=0):
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit < 1
+        or limit > 100
+        or not isinstance(offset, int)
+        or isinstance(offset, bool)
+        or offset < 0
+    ):
+        raise ValueError("Некорректный диапазон списка сессий.")
     if get_storage_backend() == "supabase":
         store = _get_supabase_store()
         try:
-            return store.list_sessions(user_id)
+            return store.list_sessions(user_id, limit, offset)
         finally:
             store.close()
-    connection = _connect()
     try:
-        rows = connection.execute(
-            """
-            SELECT id, track_name, display_name, genre, created_at, updated_at,
-                   track_path, reference_path, analysis_mode, beat_path,
-                   vocal_path, segments_json, chat_history_json
-            FROM sessions
-            WHERE user_id = ?
-            ORDER BY updated_at DESC
-            """,
-            (user_id,),
-        ).fetchall()
+        connection = _connect()
+    except sqlite3.Error as error:
+        raise RuntimeError("Не удалось открыть локальную базу сессий.") from error
+    try:
+        try:
+            rows = connection.execute(
+                """
+                SELECT id, track_name, display_name, genre, created_at,
+                       updated_at, track_path, reference_path, analysis_mode,
+                       beat_path, vocal_path, segments_json, chat_history_json
+                FROM sessions
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (user_id, limit, offset),
+            ).fetchall()
+        except sqlite3.Error as error:
+            raise RuntimeError("Не удалось загрузить список сессий.") from error
     finally:
         connection.close()
 
@@ -517,7 +611,8 @@ def list_sessions(user_id):
 def _session_file_metadata(connection, session_id, owner_id):
     rows = connection.execute(
         """
-        SELECT object_key, role, original_name, content_type, byte_size
+        SELECT object_key, role, original_name, content_type, byte_size,
+               created_at, sha256, processing_status
         FROM session_files WHERE session_id = ? AND owner_id = ?
         ORDER BY created_at
         """,
@@ -587,7 +682,10 @@ def load_session(session_id, user_id):
             return store.load_session(session_id, user_id)
         finally:
             store.close()
-    return _load_session(session_id, user_id)
+    try:
+        return _load_session(session_id, user_id)
+    except sqlite3.Error as error:
+        raise RuntimeError("Не удалось загрузить сессию из локальной базы.") from error
 
 
 def create_recovery_token(session_id, user_id):

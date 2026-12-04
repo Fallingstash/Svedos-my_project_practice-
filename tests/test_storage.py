@@ -1,7 +1,9 @@
+import hashlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from utils import storage
@@ -171,6 +173,77 @@ class SupabaseAudioStorageTests(unittest.TestCase):
                     share_token="revoked-token",
                 )
         self.assertEqual(load_shared.call_count, 2)
+
+    def test_upload_metadata_includes_hash_and_processing_state(self):
+        uploaded_file = SimpleNamespace(
+            name="track.wav",
+            type="audio/wav",
+            getbuffer=lambda: memoryview(b"audio bytes"),
+        )
+        with patch.object(storage, "create_audio_storage") as create_adapter:
+            create_adapter.return_value.save_upload.return_value = (
+                "owner-1/session-1/track.wav"
+            )
+            object_key, metadata = storage.save_audio_upload(
+                "owner-1",
+                "session-1",
+                uploaded_file,
+                "track",
+            )
+
+        self.assertEqual(object_key, "owner-1/session-1/track.wav")
+        self.assertEqual(
+            metadata["sha256"],
+            hashlib.sha256(b"audio bytes").hexdigest(),
+        )
+        self.assertEqual(metadata["processing_status"], "uploaded")
+
+    def test_backend_readiness_rejects_disabled_rls(self):
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def execute(self, query, params=()):
+                self.query = query
+
+            def fetchall(self):
+                return [
+                    {"relname": name, "relrowsecurity": name != "sessions"}
+                    for name in (
+                        "sessions",
+                        "session_files",
+                        "message_feedback",
+                        "request_rate_limits",
+                        "ai_request_logs",
+                    )
+                ]
+
+        class FakeStore:
+            def __init__(self):
+                self.connection = SimpleNamespace(cursor=FakeCursor)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        fake_store = FakeStore()
+        fake_supabase_module = ModuleType("utils.supabase_store")
+        fake_supabase_module.get_supabase_store = lambda: fake_store
+        with patch.object(
+            storage,
+            "get_storage_backend",
+            return_value="supabase",
+        ), patch.dict(
+            sys.modules,
+            {"utils.supabase_store": fake_supabase_module},
+        ):
+            with self.assertRaisesRegex(AudioStorageError, "Row Level Security"):
+                storage.validate_backend_ready()
+
+        self.assertTrue(fake_store.closed)
 
 
 class Context:

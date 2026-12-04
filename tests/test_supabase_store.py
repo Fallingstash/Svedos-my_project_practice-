@@ -63,6 +63,8 @@ class SupabaseStoreTests(unittest.TestCase):
         self.assertEqual(query.count("%s"), len(params))
         self.assertIn("WHERE sessions.user_id = EXCLUDED.user_id", query)
         self.assertIn("context_summary_message_count", query)
+        values_clause = query.split(") VALUES (", 1)[1].split(")", 1)[0]
+        self.assertEqual(values_clause.strip().rsplit(",", 1)[-1].strip(), "%s")
         self.assertEqual(params[18], "earlier choices")
         self.assertEqual(params[19], 1)
 
@@ -76,17 +78,51 @@ class SupabaseStoreTests(unittest.TestCase):
         self.assertIn(hashlib.sha256(token.encode("ascii")).hexdigest(), params)
         self.assertNotIn(token, params)
 
+    def test_analysis_marks_only_the_matching_source_file_as_analyzed(self):
+        digest = "d" * 64
+        self.connection.fake_cursor.fetchone = lambda: {
+            "track_path": "owner-1/session-1/track.wav",
+            "beat_path": None,
+            "vocal_path": None,
+        }
+
+        self.store.save_analysis(
+            "session-1",
+            "owner-1",
+            {"source_files": {"master": {"sha256": digest}}},
+        )
+
+        self.assertEqual(len(self.connection.fake_cursor.statements), 2)
+        metadata_query, metadata_params = (
+            self.connection.fake_cursor.statements[1]
+        )
+        self.assertIn("processing_status = 'analyzed'", metadata_query)
+        self.assertEqual(
+            metadata_params,
+            (
+                digest,
+                "owner-1/session-1/track.wav",
+                "session-1",
+                "owner-1",
+            ),
+        )
+
     def test_database_query_errors_are_reported_as_storage_errors(self):
         def fail_query(*args, **kwargs):
             raise psycopg.OperationalError("connection lost")
 
         self.connection.fake_cursor.execute = fail_query
 
-        with self.assertRaisesRegex(
-            SupabaseStoreError,
-            "Supabase PostgreSQL",
-        ):
-            self.store.load_session("session-1", "owner-1")
+        with self.assertLogs("utils.supabase_store", level="ERROR") as captured:
+            with self.assertRaisesRegex(
+                SupabaseStoreError,
+                "Supabase PostgreSQL",
+            ):
+                self.store.load_session("session-1", "owner-1")
+
+        self.assertIn("event=supabaseoperationfailed", captured.output[0])
+        self.assertIn("operation=load_session", captured.output[0])
+        self.assertIn("session-1", captured.output[0])
 
 
 if __name__ == "__main__":

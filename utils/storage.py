@@ -1,3 +1,4 @@
+import hashlib
 import mimetypes
 import httpx
 import uuid
@@ -216,11 +217,55 @@ def validate_backend_ready():
     store = get_supabase_store()
     try:
         with store.connection.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM sessions LIMIT 0")
+            cursor.execute(
+                """
+                SELECT sha256, processing_status
+                FROM public.session_files LIMIT 0
+                """
+            )
+            cursor.execute(
+                """
+                SELECT relation.relname, relation.relrowsecurity
+                FROM pg_class AS relation
+                JOIN pg_namespace AS namespace
+                  ON namespace.oid = relation.relnamespace
+                WHERE namespace.nspname = 'public'
+                  AND relation.relname = ANY(%s)
+                """,
+                ([
+                    "sessions",
+                    "session_files",
+                    "message_feedback",
+                    "request_rate_limits",
+                    "ai_request_logs",
+                ],),
+            )
+            tables = {
+                row["relname"]: row["relrowsecurity"]
+                for row in cursor.fetchall()
+            }
+        expected_tables = {
+            "sessions",
+            "session_files",
+            "message_feedback",
+            "request_rate_limits",
+            "ai_request_logs",
+        }
+        if tables.keys() != expected_tables:
+            raise AudioStorageError(
+                "Схема Supabase неполна. Примените все SQL-миграции Svedos."
+            )
+        if not all(tables.values()):
+            raise AudioStorageError(
+                "Включите Row Level Security для таблиц Svedos "
+                "и примените актуальные SQL-миграции."
+            )
+    except AudioStorageError:
+        raise
     except Exception as error:
         raise AudioStorageError(
-            "Supabase подключён, но схема базы недоступна. "
-            "Примените SQL-миграции."
+            "Supabase подключён, но требуемая схема недоступна. "
+            "Примените все SQL-миграции Svedos."
         ) from error
     finally:
         store.close()
@@ -245,6 +290,8 @@ def save_audio_upload(owner_id, session_id, uploaded_file, role):
         "original_name": Path(uploaded_file.name).name,
         "content_type": getattr(uploaded_file, "type", None),
         "byte_size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "processing_status": "uploaded",
     }
     return object_key, metadata
 

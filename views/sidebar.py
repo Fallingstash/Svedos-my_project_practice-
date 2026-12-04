@@ -11,6 +11,7 @@ from utils.session_store import (
     rename_session,
     revoke_share_token,
 )
+from utils.timing import timed
 
 
 def _session_label(session):
@@ -23,40 +24,15 @@ def _session_label(session):
 
 
 def _activate_session(session_id):
-    session = load_session(session_id, st.session_state.user_id)
-    if session is None:
-        st.error("Не удалось найти выбранную сессию.")
-        return
-
-    st.session_state.session_id = session["id"]
+    st.session_state.sessionto_manage = None
+    st.session_state.session_delete_confirmation_id = None
     st.session_state.recovery_mode = False
     st.session_state.recovery_token = None
-    st.query_params["sessionid"] = session["id"]
-    st.session_state.track_name = session["track_name"]
-    st.session_state.display_name = session["display_name"]
-    st.session_state.session_created_at = session["created_at"]
-    st.session_state.genre = session["genre"]
-    st.session_state.vibe_description = session["vibe_description"]
-    st.session_state.session_vibe_input = session["vibe_description"]
-    st.session_state.file_path = session["track_path"]
-    st.session_state.ref_path = session["reference_path"]
-    st.session_state.analysis_mode = session["analysis_mode"]
-    st.session_state.analysis_mode_selector = session["analysis_mode"]
-    st.session_state.beat_path = session["beat_path"]
-    st.session_state.vocal_path = session["vocal_path"]
-    st.session_state.segments = session["segments"]
-    st.session_state.chat_history = session["chat_history"]
-    st.session_state.attachedmetrics = []
-    st.session_state.analyzed = True
     st.session_state.pendingai_request = False
     st.session_state.pendingai_payload = None
     st.session_state.pendingai_error = None
-    st.session_state.sessionto_manage = None
-    st.session_state.session_delete_confirmation_id = None
-    st.session_state.old_spectrum = session["old_spectrum"]
-    st.session_state.old_frequencies = session["old_frequencies"]
-    st.session_state.view_mode = "chat"
     st.session_state.chat_upload_generation += 1
+    st.query_params["sessionid"] = session_id
     st.rerun()
 
 
@@ -97,8 +73,10 @@ def _start_new_session():
         "pendingai_request": False,
         "pendingai_payload": None,
         "pendingai_error": None,
+        "onboarding_action": None,
         "sessionto_manage": None,
         "session_delete_confirmation_id": None,
+        "session_list_offset": 0,
         "chat_upload_generation": 0,
         "recovery_mode": False,
         "recovery_token": None,
@@ -126,9 +104,21 @@ def startnew_session():
     _start_new_session()
 
 
-@st.dialog("Управление сессией")
+def _clear_session_dialog_state():
+    st.session_state.sessionto_manage = None
+    st.session_state.session_delete_confirmation_id = None
+
+
+@st.dialog(
+    "Управление сессией",
+    on_dismiss=_clear_session_dialog_state,
+)
 def _manage_session_dialog(session_id):
-    session = load_session(session_id, st.session_state.user_id)
+    try:
+        session = load_session(session_id, st.session_state.user_id)
+    except (RuntimeError, OSError) as error:
+        st.error(f"Не удалось загрузить выбранную сессию: {error}")
+        return
     if session is None:
         st.error("Не удалось найти выбранную сессию.")
         if st.button("Закрыть", key="close_missing_session_dialog"):
@@ -254,6 +244,7 @@ def _manage_session_dialog(session_id):
             else:
                 st.session_state.sessionto_manage = None
                 st.session_state.session_delete_confirmation_id = None
+                st.session_state.session_list_offset = 0
                 if session_id == st.session_state.session_id:
                     _start_new_session()
                 st.rerun()
@@ -275,6 +266,50 @@ def _manage_session_dialog(session_id):
         st.rerun()
 
 
+@st.fragment
+@timed("session_list_render")
+def _render_session_list(page_size=50):
+    page_offset = st.session_state.session_list_offset
+    try:
+        sessions = list_sessions(
+            st.session_state.user_id,
+            limit=page_size + 1,
+            offset=page_offset,
+        )
+    except (RuntimeError, OSError, ValueError) as error:
+        st.error(f"Не удалось загрузить список сессий: {error}")
+        return
+
+    if not sessions:
+        st.caption("Сохранённых сессий пока нет.")
+        return
+
+    for session in sessions[:page_size]:
+        is_active = session["id"] == st.session_state.session_id
+        label = _session_label(session)
+        if st.button(
+            f"{'📍 ' if is_active else ''}{label}",
+            key=f"open_session_{session['id']}",
+            use_container_width=True,
+        ):
+            st.session_state.sessionto_manage = session["id"]
+            st.session_state.session_delete_confirmation_id = None
+            st.rerun()
+    if page_offset > 0 and st.button(
+        "← Новее", key="session_list_previous"
+    ):
+        st.session_state.session_list_offset = max(
+            0, page_offset - page_size
+        )
+        st.rerun(scope="fragment")
+    if len(sessions) > page_size and st.button(
+        "Старее →", key="session_list_next"
+    ):
+        st.session_state.session_list_offset = page_offset + page_size
+        st.rerun(scope="fragment")
+
+
+@timed("sidebar_render")
 def render_sidebar():
     with st.sidebar:
         if st.session_state.get("readonly_mode", False):
@@ -286,22 +321,13 @@ def render_sidebar():
             st.session_state.sessionto_manage = None
         if "session_delete_confirmation_id" not in st.session_state:
             st.session_state.session_delete_confirmation_id = None
+        if "session_list_offset" not in st.session_state:
+            st.session_state.session_list_offset = 0
         st.header("Мои сессии")
         if st.button("➕ Новая сессия", use_container_width=True):
             _start_new_session()
 
-        sessions = list_sessions(st.session_state.user_id)
-        for session in sessions:
-            is_active = session["id"] == st.session_state.session_id
-            label = _session_label(session)
-            if st.button(
-                f"{'📍 ' if is_active else ''}{label}",
-                key=f"open_session_{session['id']}",
-                use_container_width=True,
-            ):
-                st.session_state.sessionto_manage = session["id"]
-                st.session_state.session_delete_confirmation_id = None
-                st.rerun()
+        _render_session_list()
 
     session_id_to_manage = st.session_state.sessionto_manage
     if session_id_to_manage:

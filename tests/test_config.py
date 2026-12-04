@@ -6,6 +6,21 @@ from utils import config
 
 
 class StorageConfigurationTests(unittest.TestCase):
+    def test_storage_environment_must_be_explicit(self):
+        with patch.object(config, "get_server_secret", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "SVEDOS_ENV"):
+                config.get_storage_backend()
+
+    def test_local_development_defaults_to_local_backend(self):
+        with patch.object(
+            config,
+            "get_server_secret",
+            side_effect=lambda name: (
+                "development" if name == "SVEDOS_ENV" else None
+            ),
+        ):
+            self.assertEqual(config.get_storage_backend(), "local")
+
     def test_production_does_not_fall_back_to_local_without_supabase_config(self):
         with patch.dict(os.environ, {"SVEDOS_ENV": "production"}, clear=True):
             with patch.object(

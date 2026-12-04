@@ -72,10 +72,9 @@ def render_onboarding(segments):
         analyze_clicked = st.form_submit_button("🚀 Начать анализ", type="primary")
 
     st.subheader("Сегменты трека (опционально)")
-    if render_segment_builder(segments, "onboarding"):
+    render_segment_builder(segments, "onboarding")
 
-        
-bands_datanalyze_clicked and analysis_mode == "master":
+    if analyze_clicked and analysis_mode == "master":
         if uploaded_file is None:
             st.error("Загрузите мастер-трек, чтобы начать анализ.")
         elif not _show_upload_errors((uploaded_file, ref_file)):

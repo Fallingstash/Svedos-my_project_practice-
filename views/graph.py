@@ -2,6 +2,7 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from utils.audioutils import get_genre_reference_curve
+from utils.timing import timed
 
 
 METRIC_HELP = {
@@ -73,6 +74,7 @@ def _render_metric_grid(
                     st.rerun()
 
 
+@timed("graph_render")
 def render_graph(
     audio_data,
     reference_data=None,

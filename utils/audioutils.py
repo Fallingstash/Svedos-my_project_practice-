@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,6 +23,7 @@ from utils.config import (
 )
 
 FFT_SIZE = 2048
+ANALYSIS_ALGORITHM_VERSION = "2"
 TRUE_PEAK_OVERSAMPLE = 4
 LUFS_WINDOW_SECONDS = 3
 FREQUENCY_BANDS = (
@@ -79,10 +81,17 @@ def validate_audio_upload(uploaded_file):
 
 
 def _format_energy(spectrum, frequencies, lower, upper):
+    value = _mean_energy(spectrum, frequencies, lower, upper)
+    if value is None:
+        return "нет данных"
+    return f"{value:.1f} дБ"
+
+
+def _mean_energy(spectrum, frequencies, lower, upper):
     mask = (frequencies >= lower) & (frequencies < upper)
     if not np.any(mask):
-        return "нет данных"
-    return f"{np.mean(spectrum[mask]):.1f} дБ"
+        return None
+    return float(np.mean(spectrum[mask]))
 
 
 def get_genre_reference_curve(genre, frequencies):
@@ -450,6 +459,26 @@ def _analyze_audio(audio, sample_rate, segments=()):
             f"{_format_energy(absolute_spectrum, frequencies, 2000, 16000)}",
         )
     )
+    frequency_bands_db = {
+        "low_20_250_hz": _mean_energy(
+            absolute_spectrum,
+            frequencies,
+            20,
+            250,
+        ),
+        "mid_250_2000_hz": _mean_energy(
+            absolute_spectrum,
+            frequencies,
+            250,
+            2000,
+        ),
+        "high_2000_16000_hz": _mean_energy(
+            absolute_spectrum,
+            frequencies,
+            2000,
+            16000,
+        ),
+    }
 
     loudness = _integrated_loudness(selected_audio, sample_rate)
     sample_peak = float(np.max(np.abs(selected_audio)))
@@ -499,9 +528,11 @@ def _analyze_audio(audio, sample_rate, segments=()):
         "frequencies": frequencies,
         "request_str": request_str,
         "bands_str": bands_str,
+        "frequency_bands_db": frequency_bands_db,
         "dynamics_str": ". ".join(dynamics_lines) + ".",
         "loudness": loudness,
         "max_short_term_lufs": max_short_term_lufs,
+        "rms_dbfs": rms_db,
         "max_peak_db": max_peak_db,
         "true_peak_db": true_peak_db,
         "crest_factor": crest_factor,
@@ -539,7 +570,14 @@ def _analyze_audio(audio, sample_rate, segments=()):
 
 
 @st.cache_data(show_spinner=False)
-def _analyze_audio_cached(file_path, file_size, modified_ns, segments):
+def _analyze_audio_cached(
+    file_path,
+    file_size,
+    modified_ns,
+    content_sha256,
+    algorithm_version,
+    segments,
+):
     try:
         audio_info = sf.info(file_path)
     except Exception as error:
@@ -557,10 +595,11 @@ def _analyze_audio_cached(file_path, file_size, modified_ns, segments):
     return _analyze_audio(audio, sample_rate, segments)
 
 
-def analyze_audio_file(file_path, segments=()):
+def analyze_audio_file(file_path, segments=(), file_sha256=None):
     resolved_path = str(Path(file_path).resolve())
     try:
         file_stat = Path(resolved_path).stat()
+        content_sha256 = file_sha256 or audio_file_sha256(resolved_path)
     except OSError as error:
         raise ValueError(INVALID_AUDIO_FILE_MESSAGE) from error
     segment_key = tuple(tuple(segment) for segment in segments)
@@ -568,8 +607,80 @@ def analyze_audio_file(file_path, segments=()):
         resolved_path,
         file_stat.st_size,
         file_stat.st_mtime_ns,
+        content_sha256,
+        ANALYSIS_ALGORITHM_VERSION,
         segment_key,
     )
+
+
+def audio_file_sha256(file_path):
+    digest = hashlib.sha256()
+    with Path(file_path).open("rb") as audio_file:
+        for chunk in iter(lambda: audio_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def is_sha256(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.lower())
+    )
+
+
+def remember_audio_sha256(file_path, cache, cache_key, digest):
+    if not is_sha256(digest):
+        return
+    stat = Path(file_path).stat()
+    cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "sha256": digest.lower(),
+    }
+
+
+def cached_audio_sha256(
+    file_path,
+    cache,
+    cache_key,
+    persisted_digest=None,
+    verify_persisted=False,
+):
+    file_path = Path(file_path)
+    stat = file_path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    cached = cache.get(cache_key)
+    if cached and (
+        cached.get("size"),
+        cached.get("mtime_ns"),
+    ) == signature and (
+        not is_sha256(persisted_digest)
+        or cached.get("sha256") == persisted_digest.lower()
+    ):
+        return cached["sha256"]
+
+    if (
+        is_sha256(persisted_digest)
+        and cached is None
+        and not verify_persisted
+    ):
+        remember_audio_sha256(
+            file_path,
+            cache,
+            cache_key,
+            persisted_digest,
+        )
+        return persisted_digest.lower()
+
+    digest = audio_file_sha256(file_path)
+    if (
+        is_sha256(persisted_digest)
+        and digest.lower() != persisted_digest.lower()
+    ):
+        raise ValueError("Файл изменился после загрузки; загрузите его повторно.")
+    remember_audio_sha256(file_path, cache, cache_key, digest)
+    return digest
 
 
 def _find_conflict_zones(beat_data, vocal_data):
@@ -621,9 +732,18 @@ def _find_conflict_zones(beat_data, vocal_data):
     return sorted(zones, key=lambda zone: zone["strength_db"], reverse=True)[:6]
 
 
-def analyzestems(beat_path, vocal_path, segments=()):
-    beat_data = analyze_audio_file(beat_path, segments)
-    vocal_data = analyze_audio_file(vocal_path, segments)
+def analyzestems(beat_path, vocal_path, segments=(), file_sha256=None):
+    file_sha256 = file_sha256 or {}
+    beat_data = analyze_audio_file(
+        beat_path,
+        segments,
+        file_sha256=file_sha256.get("beat", {}).get("sha256"),
+    )
+    vocal_data = analyze_audio_file(
+        vocal_path,
+        segments,
+        file_sha256=file_sha256.get("vocal", {}).get("sha256"),
+    )
     conflict_zones = _find_conflict_zones(beat_data, vocal_data)
 
     if conflict_zones:

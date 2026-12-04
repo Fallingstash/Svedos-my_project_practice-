@@ -6,4 +6,7 @@ venv/
 __pycache__/
 *.pyc
 history/
+/backups/
 .streamlit/secrets.toml
+node_modules/
+supabase/.temp/
