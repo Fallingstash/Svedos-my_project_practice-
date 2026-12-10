@@ -570,7 +570,8 @@ def list_sessions(user_id, limit=50, offset=0):
                 """
                 SELECT id, track_name, display_name, genre, created_at,
                        updated_at, track_path, reference_path, analysis_mode,
-                       beat_path, vocal_path, segments_json, chat_history_json
+                       beat_path, vocal_path, segments_json, chat_history_json,
+                       share_enabled
                 FROM sessions
                 WHERE user_id = ?
                 ORDER BY updated_at DESC
@@ -603,6 +604,7 @@ def list_sessions(user_id, limit=50, offset=0):
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "latest_answer": latest_answer,
+                "share_enabled": bool(row["share_enabled"]),
             }
         )
     return sessions

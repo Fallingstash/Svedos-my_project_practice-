@@ -12,6 +12,7 @@ from utils.supabase_store import SupabaseStore, SupabaseStoreError
 class FakeCursor:
     def __init__(self):
         self.statements = []
+        self.rows = []
 
     def __enter__(self):
         return self
@@ -24,6 +25,9 @@ class FakeCursor:
 
     def fetchone(self):
         return {"id": "session-1"}
+
+    def fetchall(self):
+        return self.rows
 
 
 class FakeConnection:
@@ -77,6 +81,28 @@ class SupabaseStoreTests(unittest.TestCase):
         self.assertIn("share_token_hash", query)
         self.assertIn(hashlib.sha256(token.encode("ascii")).hexdigest(), params)
         self.assertNotIn(token, params)
+
+    def test_session_list_reports_share_state_without_token_material(self):
+        now = datetime.now(timezone.utc)
+        self.connection.fake_cursor.rows = [
+            {
+                "id": "session-1",
+                "track_name": "mix.wav",
+                "display_name": "Mix",
+                "genre": "Рэп",
+                "created_at": now,
+                "updated_at": now,
+                "chat_history_json": [],
+                "share_enabled": True,
+            }
+        ]
+
+        sessions = self.store.list_sessions("owner-1")
+
+        query, _params = self.connection.fake_cursor.statements[0]
+        self.assertIn("share_enabled", query)
+        self.assertTrue(sessions[0]["share_enabled"])
+        self.assertNotIn("share_token", sessions[0])
 
     def test_analysis_marks_only_the_matching_source_file_as_analyzed(self):
         digest = "d" * 64

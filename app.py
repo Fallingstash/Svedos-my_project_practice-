@@ -133,14 +133,12 @@ SESSION_DEFAULTS = {
     "pendingai_error": None,
     "onboarding_action": None,
     "chat_upload_generation": 0,
-    "sessionto_manage": None,
     "session_delete_confirmation_id": None,
     "recovery_mode": False,
     "recovery_token": None,
     "readonly_mode": False,
     "share_token": None,
     "share_link": None,
-    "share_confirmation_session_id": None,
     "file_refs": {},
     "file_metadata": [],
     "analysis_data": None,
@@ -233,7 +231,7 @@ st.markdown(
             overflow: hidden;
         }
         [data-testid="stMainBlockContainer"] {
-            max-width: 920px;
+            max-width: 1200px;
             margin: 0 auto;
             height: 100dvh;
             min-height: 0;
@@ -249,7 +247,7 @@ st.markdown(
             min-height: 0;
         }
         [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
-            height: min(720px, max(0px, calc(100dvh - 300px))) !important;
+            height: min(840px, max(0px, calc(100dvh - 260px))) !important;
             min-height: 0;
             flex: 0 1 auto !important;
         }
@@ -275,7 +273,7 @@ st.markdown(
         }
         .st-key-svedos_composer {
             width: 100%;
-            max-width: 920px;
+            max-width: 1200px;
             margin-left: auto;
             margin-right: auto;
         }
@@ -288,10 +286,14 @@ st.markdown(
         }
         [data-testid="stChatMessage"] {
             width: 100%;
-            max-width: 800px;
+            max-width: 1080px;
             margin-left: auto;
             margin-right: auto;
             overflow-wrap: anywhere;
+            transform: translateX(-24px);
+        }
+        [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] {
+            max-width: 84ch;
         }
         [class*="st-key-chat_history_"] [data-testid="stVerticalBlockBorderWrapper"] {
             border: 0;
@@ -304,9 +306,12 @@ st.markdown(
                 padding-right: 0.5rem;
             }
             [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
-                height: min(720px, max(0px, calc(100dvh - 420px))) !important;
+                height: min(840px, max(0px, calc(100dvh - 260px))) !important;
             }
             .st-key-svedos_composer {
+                max-width: 100%;
+            }
+            [data-testid="stChatMessage"] {
                 max-width: 100%;
             }
         }

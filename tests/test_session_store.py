@@ -201,6 +201,18 @@ class SessionStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session_store.list_sessions("owner-1", limit=0)
 
+    def test_session_list_reports_share_state_without_exposing_token(self):
+        session_store.save_session(self.make_session(), "owner-1")
+        self.assertFalse(
+            session_store.list_sessions("owner-1")[0]["share_enabled"]
+        )
+
+        token = session_store.create_share_token("session-1", "owner-1")
+        session = session_store.list_sessions("owner-1")[0]
+
+        self.assertTrue(session["share_enabled"])
+        self.assertNotIn(token, repr(session))
+
     def test_upsert_cannot_transfer_session_to_another_owner(self):
         session_store.save_session(self.make_session(), "owner-1")
         attempted_transfer = self.make_session(user_id="other-user")

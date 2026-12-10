@@ -485,7 +485,7 @@ def render_chat(
                     st.rerun()
 
     chat_box = st.container(
-        height=720,
+        height=820,
         key=_chat_history_container_key(session_id, chat_history),
     )
     with chat_box:

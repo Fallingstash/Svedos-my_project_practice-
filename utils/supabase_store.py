@@ -282,7 +282,7 @@ class SupabaseStore:
             cursor.execute(
                 """
                 SELECT id, track_name, display_name, genre, created_at,
-                       updated_at, chat_history_json
+                       updated_at, chat_history_json, share_enabled
                 FROM sessions WHERE user_id = %s ORDER BY updated_at DESC
                 LIMIT %s OFFSET %s
                 """,
@@ -305,6 +305,7 @@ class SupabaseStore:
                 "created_at": row["created_at"].isoformat(),
                 "updated_at": row["updated_at"].isoformat(),
                 "latest_answer": latest,
+                "share_enabled": bool(row["share_enabled"]),
             })
         return result
 
