@@ -135,6 +135,20 @@ class AIRequestTests(unittest.TestCase):
         self.assertEqual(diagnostics["latest_question"], "Как улучшить трек?")
         self.assertIn('"frequency_bands_db"', diagnostics["dsp_context"])
 
+    def test_prompt_requests_interpretation_instead_of_metric_dump(self):
+        state = SessionState(attachedmetrics=[])
+        with patch.object(aiutils.st, "session_state", state):
+            system_prompt, _ = aiutils.get_strict_prompt(
+                question="Почему вокал теряется?",
+                genre_name="Рэп",
+                structured_metrics={"sources": {"master": {"metrics": {}}}},
+            )
+
+        self.assertIn("не перепечатывай", system_prompt)
+        self.assertIn("отделяй измеренный факт от гипотезы", system_prompt)
+        self.assertIn("один главный следующий эксперимент", system_prompt)
+        self.assertIn("уже испробованный или отвергнутый совет", system_prompt)
+
     def test_abandoned_request_remains_saved_but_is_excluded_from_ai_context(self):
         state = SessionState(context_summary="", context_summary_message_count=0)
         history = [

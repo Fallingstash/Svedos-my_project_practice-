@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -159,23 +160,29 @@ class AnalysisContextTests(unittest.TestCase):
             )
         )
 
-    def test_chat_container_key_changes_only_for_new_message_or_session(self):
+    def test_chat_container_key_stays_stable_as_history_grows(self):
         history = [{"role": "user", "content": "Вопрос"}]
-        initial_key = _chat_history_container_key("session-1", history)
+        initial_key = _chat_history_container_key("session-1")
 
         self.assertEqual(
-            _chat_history_container_key("session-1", history),
+            _chat_history_container_key("session-1"),
             initial_key,
         )
         history.append({"role": "assistant", "content": "Ответ"})
-        self.assertNotEqual(
-            _chat_history_container_key("session-1", history),
+        self.assertEqual(
+            _chat_history_container_key("session-1"),
             initial_key,
         )
         self.assertNotEqual(
-            _chat_history_container_key("session-2", history),
-            _chat_history_container_key("session-1", history),
+            _chat_history_container_key("session-2"),
+            _chat_history_container_key("session-1"),
         )
+
+    def test_chat_renderer_does_not_issue_programmatic_scroll_commands(self):
+        source = Path(chat_view.__file__).read_text(encoding="utf-8")
+
+        for scroll_command in ("scrollIntoView", "scrollTo", "scrollTop"):
+            self.assertNotIn(scroll_command, source)
 
 
 class PendingRequestViewTests(unittest.TestCase):

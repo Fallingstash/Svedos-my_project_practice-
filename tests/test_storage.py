@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from utils import storage
 from utils.storage import AudioStorageError, SupabaseAudioStorage
+from storage3.exceptions import StorageApiError
 
 
 class FakeBucket:
@@ -15,6 +16,7 @@ class FakeBucket:
         self.uploaded = None
         self.removed = []
         self.upload_error = None
+        self.remove_error = None
 
     def upload(self, key, path, options):
         if self.upload_error:
@@ -22,6 +24,8 @@ class FakeBucket:
         self.uploaded = (key, Path(path).read_bytes(), options)
 
     def remove(self, paths):
+        if self.remove_error:
+            raise self.remove_error
         self.removed.extend(paths)
 
 
@@ -63,24 +67,78 @@ class SupabaseAudioStorageTests(unittest.TestCase):
             self.client.bucket.uploaded[2]["content-type"],
             "audio/wav",
         )
+        self.assertEqual(self.client.bucket.uploaded[2]["upsert"], "false")
 
     def test_failed_upload_attempts_to_remove_a_partially_created_object(self):
-        self.client.bucket.upload_error = RuntimeError("connection lost")
+        upload_error = StorageApiError(
+            "provider response contains private request details",
+            "MockStorageFailure",
+            502,
+        )
+        self.client.bucket.upload_error = upload_error
         adapter = SupabaseAudioStorage(self.client)
 
-        with self.assertRaises(AudioStorageError):
-            adapter.save_upload(
-                "owner-1",
-                "session-1",
-                "track.wav",
-                memoryview(b"audio bytes"),
-                "audio/wav",
-            )
+        with self.assertLogs("utils.storage", level="ERROR") as captured:
+            with self.assertRaises(AudioStorageError) as raised:
+                adapter.save_upload(
+                    "owner-1",
+                    "session-1",
+                    "track.wav",
+                    memoryview(b"audio bytes"),
+                    "audio/wav",
+                )
 
         self.assertEqual(len(self.client.bucket.removed), 1)
         self.assertTrue(
             self.client.bucket.removed[0].startswith("owner-1/session-1/")
         )
+        self.assertIs(raised.exception.__cause__, upload_error)
+        self.assertIn("HTTP 502", str(raised.exception))
+        self.assertIn("code=MockStorageFailure", str(raised.exception))
+        self.assertIn("operation=upload", captured.output[0])
+        self.assertIn("stage=storage_api_upload", captured.output[0])
+        self.assertIn("error_type=StorageApiError", captured.output[0])
+        self.assertIn(
+            "supabase_error_code=MockStorageFailure",
+            captured.output[0],
+        )
+        self.assertNotIn(
+            "provider response contains private request details",
+            captured.output[0],
+        )
+        self.assertNotIn("audio bytes", captured.output[0])
+
+    def test_cleanup_failure_keeps_original_upload_diagnostic(self):
+        upload_error = StorageApiError(
+            "sensitive provider response body",
+            "ServiceUnavailable",
+            503,
+        )
+        self.client.bucket.upload_error = upload_error
+        self.client.bucket.remove_error = RuntimeError(
+            "sensitive cleanup response body"
+        )
+        adapter = SupabaseAudioStorage(self.client)
+
+        with self.assertLogs("utils.storage", level="ERROR") as captured:
+            with self.assertRaises(AudioStorageError) as raised:
+                adapter.save_upload(
+                    "owner-1",
+                    "session-1",
+                    "track.wav",
+                    memoryview(b"audio bytes"),
+                    "audio/wav",
+                )
+
+        self.assertIs(raised.exception.__cause__, upload_error)
+        self.assertIn("HTTP 503", str(raised.exception))
+        self.assertIn("code=ServiceUnavailable", str(raised.exception))
+        self.assertIn("RuntimeError", str(raised.exception))
+        self.assertEqual(len(captured.output), 2)
+        self.assertIn("stage=storage_api_upload", captured.output[0])
+        self.assertIn("stage=upload_rollback", captured.output[1])
+        self.assertNotIn("sensitive provider response body", "\n".join(captured.output))
+        self.assertNotIn("sensitive cleanup response body", "\n".join(captured.output))
 
     def test_download_streams_authenticated_bytes_to_owned_file(self):
         adapter = SupabaseAudioStorage(self.client)
@@ -197,6 +255,26 @@ class SupabaseAudioStorageTests(unittest.TestCase):
             hashlib.sha256(b"audio bytes").hexdigest(),
         )
         self.assertEqual(metadata["processing_status"], "uploaded")
+
+    def test_failed_storage_upload_does_not_create_file_metadata(self):
+        uploaded_file = SimpleNamespace(
+            name="track.wav",
+            type="audio/wav",
+            getbuffer=lambda: memoryview(b"audio bytes"),
+        )
+        with patch.object(storage, "create_audio_storage") as create_adapter:
+            create_adapter.return_value.save_upload.side_effect = AudioStorageError(
+                "Storage API rejected upload."
+            )
+            with self.assertRaises(AudioStorageError):
+                storage.save_audio_upload(
+                    "owner-1",
+                    "session-1",
+                    uploaded_file,
+                    "track",
+                )
+
+        create_adapter.return_value.save_upload.assert_called_once()
 
     def test_backend_readiness_rejects_disabled_rls(self):
         class FakeCursor:

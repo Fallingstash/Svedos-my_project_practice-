@@ -1,9 +1,12 @@
 import hashlib
+import logging
 import mimetypes
-import httpx
+import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote
+
+import httpx
 
 from utils.config import (
     MAX_UPLOAD_SIZE_BYTES,
@@ -13,6 +16,49 @@ from utils.config import (
 
 
 PRIVATE_BUCKET = "svedos-audio"
+logger = logging.getLogger(__name__)
+
+
+def _storage_error_details(error):
+    status = getattr(error, "status", None) or getattr(
+        error, "status_code", None
+    )
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if status is not None:
+        status = re.sub(r"[^A-Za-z0-9_.-]", "", str(status))[:32] or None
+
+    code = getattr(error, "code", None)
+    if code is not None:
+        code = re.sub(r"[^A-Za-z0-9_.-]", "", str(code))[:64] or None
+    return type(error).__name__, status, code
+
+
+def _log_storage_failure(operation, stage, error):
+    error_type, status, code = _storage_error_details(error)
+    logger.error(
+        "Storage lifecycle event=storage_operation_failed bucket=%s "
+        "operation=%s stage=%s error_type=%s http_status=%s "
+        "supabase_error_code=%s",
+        PRIVATE_BUCKET,
+        operation,
+        stage,
+        error_type,
+        status or "unavailable",
+        code or "unavailable",
+    )
+
+
+def _format_storage_error(error):
+    error_type, status, code = _storage_error_details(error)
+    details = [error_type]
+    if status:
+        details.append(f"HTTP {status}")
+    if code:
+        details.append(f"code={code}")
+    return ", ".join(details)
+
+
 def _data_directory():
     from utils import session_store
 
@@ -121,26 +167,49 @@ class SupabaseAudioStorage:
                 local_path = Path(temp_dir) / Path(filename).name
                 with local_path.open("xb") as target:
                     target.write(data)
-                self.bucket.upload(
-                    key,
-                    local_path,
-                    {
-                        "content-type": content_type or "application/octet-stream",
-                        "upsert": "false",
-                    },
-                )
-        except Exception as upload_error:
-            try:
-                self.bucket.remove([key])
-            except Exception as cleanup_error:
-                raise AudioStorageError(
-                    "Загрузка аудио в Supabase не подтверждена, и не удалось "
-                    "проверить очистку временного объекта. Проверьте bucket "
-                    "перед повторной загрузкой."
-                ) from cleanup_error
+                try:
+                    self.bucket.upload(
+                        key,
+                        local_path,
+                        {
+                            "content-type": (
+                                content_type or "application/octet-stream"
+                            ),
+                            "upsert": "false",
+                        },
+                    )
+                except Exception as upload_error:
+                    _log_storage_failure(
+                        "upload",
+                        "storage_api_upload",
+                        upload_error,
+                    )
+                    try:
+                        self.bucket.remove([key])
+                    except Exception as cleanup_error:
+                        _log_storage_failure(
+                            "remove",
+                            "upload_rollback",
+                            cleanup_error,
+                        )
+                        raise AudioStorageError(
+                            "Не удалось загрузить аудио в Supabase Storage "
+                            f"({_format_storage_error(upload_error)}); "
+                            "очистка временного объекта не подтверждена "
+                            f"({_format_storage_error(cleanup_error)}). "
+                            "Проверьте bucket перед повторной загрузкой."
+                        ) from upload_error
+                    raise AudioStorageError(
+                        "Не удалось загрузить аудио в Supabase Storage "
+                        f"({_format_storage_error(upload_error)})."
+                    ) from upload_error
+        except AudioStorageError:
+            raise
+        except OSError as error:
+            _log_storage_failure("upload", "temporary_file", error)
             raise AudioStorageError(
-                "Не удалось загрузить аудио в Supabase Storage."
-            ) from upload_error
+                "Не удалось подготовить временный файл для загрузки."
+            ) from error
         return key
 
     def download_bytes(self, owner_id, session_id, object_key):

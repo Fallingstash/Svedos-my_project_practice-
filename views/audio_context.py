@@ -610,15 +610,11 @@ def render_turn_audio_analytics(
             (profile := profiles.get(attachment.get("file_id"))),
         )
     ]
-    has_saved_profiles = any(
-        isinstance(profiles.get(attachment.get("file_id")), dict)
-        for attachment in attachments
-    )
     panel_context_id = str(
         request_id
         or "_".join(sorted(str(file_id) for file_id in file_ids if file_id))
     )
-    with st.expander("Аналитика", expanded=has_saved_profiles):
+    with st.expander("Аналитика", expanded=False):
         if not snapshot_is_historical:
             st.caption(
                 "Для этого старого ответа снимок не сохранён; ниже показаны "

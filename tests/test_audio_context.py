@@ -353,7 +353,7 @@ class AudioContextTests(unittest.TestCase):
 
         self.assertEqual(
             expander_calls,
-            [("Аналитика", True)],
+            [("Аналитика", False)],
         )
         self.assertEqual(len(rendered_graphs), 3)
         self.assertEqual(
@@ -437,7 +437,7 @@ class AudioContextTests(unittest.TestCase):
 
         self.assertNotIn(2, column_calls)
         self.assertEqual(tab_calls, [["Мастер"]])
-        self.assertEqual(expander_calls[0], ("Аналитика", True))
+        self.assertEqual(expander_calls[0], ("Аналитика", False))
         self.assertTrue(
             any("текущие профили" in caption for caption in captions)
         )

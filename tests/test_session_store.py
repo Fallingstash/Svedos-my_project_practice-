@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -139,6 +140,9 @@ class SessionStoreTests(unittest.TestCase):
             self.make_session("first-upload-session"),
             "owner-1",
         )
+        previous_activity = session_store.list_sessions("owner-1")[0][
+            "last_message_at"
+        ]
         session_store.save_analysis(
             "first-upload-session",
             "owner-1",
@@ -150,6 +154,10 @@ class SessionStoreTests(unittest.TestCase):
             "owner-1",
         )
         self.assertEqual(loaded["analysis_data"], analysis_data)
+        self.assertEqual(
+            session_store.list_sessions("owner-1")[0]["last_message_at"],
+            previous_activity,
+        )
 
     def test_session_list_supports_owner_scoped_pages(self):
         for session_id in ("session-1", "session-2", "session-3"):
@@ -157,16 +165,16 @@ class SessionStoreTests(unittest.TestCase):
         connection = session_store._connect()
         try:
             connection.execute(
-                "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                ("2026-01-03T00:00:00+00:00", "session-3"),
+                "UPDATE sessions SET last_message_at = ? WHERE id = ?",
+                ("2026-01-03T00:00:00.000000Z", "session-3"),
             )
             connection.execute(
-                "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                ("2026-01-02T00:00:00+00:00", "session-2"),
+                "UPDATE sessions SET last_message_at = ? WHERE id = ?",
+                ("2026-01-02T00:00:00.000000Z", "session-2"),
             )
             connection.execute(
-                "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                ("2026-01-01T00:00:00+00:00", "session-1"),
+                "UPDATE sessions SET last_message_at = ? WHERE id = ?",
+                ("2026-01-01T00:00:00.000000Z", "session-1"),
             )
             connection.commit()
         finally:
@@ -203,6 +211,9 @@ class SessionStoreTests(unittest.TestCase):
 
     def test_session_list_reports_share_state_without_exposing_token(self):
         session_store.save_session(self.make_session(), "owner-1")
+        previous_activity = session_store.list_sessions("owner-1")[0][
+            "last_message_at"
+        ]
         self.assertFalse(
             session_store.list_sessions("owner-1")[0]["share_enabled"]
         )
@@ -211,6 +222,7 @@ class SessionStoreTests(unittest.TestCase):
         session = session_store.list_sessions("owner-1")[0]
 
         self.assertTrue(session["share_enabled"])
+        self.assertEqual(session["last_message_at"], previous_activity)
         self.assertNotIn(token, repr(session))
 
     def test_upsert_cannot_transfer_session_to_another_owner(self):
@@ -412,6 +424,9 @@ class SessionStoreTests(unittest.TestCase):
 
     def test_rename_and_message_rate_limit_are_scoped(self):
         session_store.save_session(self.make_session(), "owner-1")
+        previous_activity = session_store.list_sessions("owner-1")[0][
+            "last_message_at"
+        ]
         with self.assertRaises(ValueError):
             session_store.rename_session("session-1", "other-user", "Changed")
 
@@ -420,9 +435,142 @@ class SessionStoreTests(unittest.TestCase):
             session_store.load_session("session-1", "owner-1")["display_name"],
             "Mix v2",
         )
+        self.assertEqual(
+            session_store.list_sessions("owner-1")[0]["last_message_at"],
+            previous_activity,
+        )
         self.assertTrue(session_store.allow_ai_request("owner-1"))
         self.assertFalse(session_store.allow_ai_request("owner-1"))
         self.assertTrue(session_store.allow_ai_request("other-user"))
+
+    def test_new_user_and_assistant_messages_update_activity_order(self):
+        session_a = self.make_session("session-a")
+        session_b = self.make_session("session-b")
+        fixed_times = iter(
+            [
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+                datetime(2026, 1, 2, tzinfo=timezone.utc),
+                datetime(2026, 1, 3, tzinfo=timezone.utc),
+                datetime(2026, 1, 4, tzinfo=timezone.utc),
+            ]
+        )
+        with patch.object(session_store, "datetime") as mocked_datetime:
+            mocked_datetime.now.side_effect = lambda *_args, **_kwargs: next(
+                fixed_times
+            )
+            session_store.save_session(session_a, "owner-1")
+            session_store.save_session(session_b, "owner-1")
+            session_a["chat_history"].append(
+                {"role": "user", "content": "Новый вопрос"}
+            )
+            session_store.save_session(session_a, "owner-1")
+            user_activity = session_store.list_sessions("owner-1")[0][
+                "last_message_at"
+            ]
+            session_a["chat_history"].append(
+                {"role": "assistant", "content": "Новый ответ"}
+            )
+            session_store.save_session(session_a, "owner-1")
+
+        sessions = session_store.list_sessions("owner-1")
+        self.assertEqual(sessions[0]["id"], "session-a")
+        self.assertEqual(
+            user_activity,
+            "2026-01-03T00:00:00.000000Z",
+        )
+        self.assertEqual(
+            sessions[0]["last_message_at"],
+            "2026-01-04T00:00:00.000000Z",
+        )
+        self.assertEqual(sessions[1]["id"], "session-b")
+
+    def test_empty_new_session_uses_creation_time_for_initial_position(self):
+        session = self.make_session("empty-session")
+        session["created_at"] = "2026-01-03T12:30:00+03:00"
+        session["chat_history"] = [
+            {
+                "role": "assistant",
+                "content": "welcome",
+                "_svedos_welcome": True,
+            }
+        ]
+
+        session_store.save_session(session, "owner-1")
+
+        self.assertEqual(
+            session_store.list_sessions("owner-1")[0]["last_message_at"],
+            "2026-01-03T09:30:00.000000Z",
+        )
+
+    def test_legacy_activity_uses_updated_or_created_time_by_history(self):
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                track_name TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                genre TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                track_path TEXT NOT NULL,
+                reference_path TEXT,
+                analysis_mode TEXT NOT NULL DEFAULT 'master',
+                beat_path TEXT,
+                vocal_path TEXT,
+                segments_json TEXT NOT NULL,
+                chat_history_json TEXT NOT NULL,
+                vibe_description TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        common = (
+            "owner-1",
+            "track.wav",
+            "Mix",
+            "Рэп",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-05T00:00:00+00:00",
+            "track.wav",
+            "[]",
+        )
+        connection.executemany(
+            """
+            INSERT INTO sessions (
+                id, user_id, track_name, display_name, genre, created_at,
+                updated_at, track_path, segments_json, chat_history_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "legacy-active",
+                    *common,
+                    '[{"role":"user","content":"saved"}]',
+                ),
+                (
+                    "legacy-empty",
+                    *common,
+                    '[{"role":"assistant","content":"welcome",'
+                    '"_svedos_welcome":true}]',
+                ),
+            ],
+        )
+        connection.commit()
+        connection.close()
+
+        sessions = {
+            item["id"]: item for item in session_store.list_sessions("owner-1")
+        }
+
+        self.assertEqual(
+            sessions["legacy-active"]["last_message_at"],
+            "2026-01-05T00:00:00.000000Z",
+        )
+        self.assertEqual(
+            sessions["legacy-empty"]["last_message_at"],
+            "2026-01-01T00:00:00.000000Z",
+        )
 
     def test_concurrent_requests_apply_the_rate_limit_once(self):
         with ThreadPoolExecutor(max_workers=6) as executor:

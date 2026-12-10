@@ -258,6 +258,21 @@ st.markdown(
         [data-testid="stSidebar"] {
             min-width: 260px;
         }
+        [class*="st-key-session_actions_"] [data-testid="stPopoverButton"] {
+            justify-content: center;
+            padding-left: 0;
+            padding-right: 0;
+        }
+        [class*="st-key-session_actions_"] [data-testid="stPopoverButton"] > div {
+            justify-content: center;
+        }
+        [class*="st-key-session_actions_"] [data-testid="stPopoverButton"] [data-testid="stMarkdownContainer"] p {
+            font-size: 0;
+            line-height: 0;
+        }
+        [class*="st-key-session_actions_"] [data-testid="stPopoverButton"] [data-testid="stIconMaterial"] {
+            transform: translateX(-3px);
+        }
         [data-testid="stSidebarCollapseButton"],
         [data-testid="stExpandSidebarButton"] {
             position: fixed !important;

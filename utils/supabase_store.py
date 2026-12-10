@@ -8,6 +8,10 @@ from functools import wraps
 import psycopg
 
 from utils.config import get_server_secret, RATE_LIMIT_SECONDS
+from utils.session_activity import (
+    last_message_activity_at,
+    normalize_activity_timestamp,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +127,9 @@ class SupabaseStore:
             "genre": row["genre"],
             "created_at": row["created_at"].isoformat(),
             "updated_at": row["updated_at"].isoformat(),
+            "last_message_at": normalize_activity_timestamp(
+                row.get("last_message_at") or row["created_at"]
+            ),
             "track_path": row["track_path"],
             "reference_path": row["reference_path"],
             "analysis_mode": row["analysis_mode"],
@@ -147,39 +154,69 @@ class SupabaseStore:
         if not owner_id or session.get("user_id") != owner_id:
             raise PermissionError("Сохранять сессию может только её владелец.")
         now = datetime.now(timezone.utc)
-        params = (
-            session["id"], owner_id, session["track_name"],
-            session.get("display_name", session["track_name"]),
-            session["genre"], session.get("created_at", now),
-            now, session.get("track_path"), session.get("reference_path"),
-            session.get("analysis_mode", "master"), session.get("beat_path"),
-            session.get("vocal_path"),
-            json.dumps(session.get("segments", []), ensure_ascii=False),
-            json.dumps(session.get("chat_history", []), ensure_ascii=False),
-            session.get("vibe_description", ""),
-            json.dumps(session["old_spectrum"])
-            if session.get("old_spectrum") is not None else None,
-            json.dumps(session["old_frequencies"])
-            if session.get("old_frequencies") is not None else None,
-            json.dumps(session["analysis_data"], ensure_ascii=False)
-            if session.get("analysis_data") is not None else None,
-            session.get("context_summary", ""),
-            session.get("context_summary_message_count", 0),
-        )
+        chat_history = session.get("chat_history", [])
         try:
             with self.connection.transaction():
                 with self.connection.cursor() as cursor:
                     cursor.execute(
                         """
+                        SELECT chat_history_json, last_message_at
+                        FROM sessions WHERE id = %s AND user_id = %s
+                        FOR UPDATE
+                        """,
+                        (session["id"], owner_id),
+                    )
+                    existing = cursor.fetchone()
+                    existing_history = None
+                    if (
+                        existing is not None
+                        and existing.get("chat_history_json") is not None
+                    ):
+                        existing_history = existing["chat_history_json"]
+                        if isinstance(existing_history, str):
+                            existing_history = json.loads(existing_history)
+                    last_message_at = last_message_activity_at(
+                        existing_history,
+                        chat_history,
+                        (
+                            existing.get("last_message_at")
+                            if existing is not None
+                            else None
+                        ),
+                        session.get("created_at", now),
+                        now,
+                    )
+                    params = (
+                        session["id"], owner_id, session["track_name"],
+                        session.get("display_name", session["track_name"]),
+                        session["genre"], session.get("created_at", now),
+                        now, last_message_at, session.get("track_path"),
+                        session.get("reference_path"),
+                        session.get("analysis_mode", "master"),
+                        session.get("beat_path"), session.get("vocal_path"),
+                        json.dumps(session.get("segments", []), ensure_ascii=False),
+                        json.dumps(chat_history, ensure_ascii=False),
+                        session.get("vibe_description", ""),
+                        json.dumps(session["old_spectrum"])
+                        if session.get("old_spectrum") is not None else None,
+                        json.dumps(session["old_frequencies"])
+                        if session.get("old_frequencies") is not None else None,
+                        json.dumps(session["analysis_data"], ensure_ascii=False)
+                        if session.get("analysis_data") is not None else None,
+                        session.get("context_summary", ""),
+                        session.get("context_summary_message_count", 0),
+                    )
+                    cursor.execute(
+                        """
                         INSERT INTO sessions (
                           id, user_id, track_name, display_name, genre, created_at,
-                          updated_at, track_path, reference_path, analysis_mode,
-                          beat_path, vocal_path, segments_json, chat_history_json,
-                          vibe_description, old_spectrum_json, old_frequencies_json,
-                          analysis_json, context_summary,
+                          updated_at, last_message_at, track_path, reference_path,
+                          analysis_mode, beat_path, vocal_path, segments_json,
+                          chat_history_json, vibe_description, old_spectrum_json,
+                          old_frequencies_json, analysis_json, context_summary,
                           context_summary_message_count
                         ) VALUES (
-                          %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                          %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
                           %s::jsonb,%s::jsonb,%s,%s,%s::jsonb,%s::jsonb,
                           %s,%s
                         )
@@ -190,6 +227,7 @@ class SupabaseStore:
                             THEN EXCLUDED.display_name ELSE sessions.display_name END,
                           genre = EXCLUDED.genre,
                           updated_at = EXCLUDED.updated_at,
+                            last_message_at = EXCLUDED.last_message_at,
                           track_path = EXCLUDED.track_path,
                           reference_path = EXCLUDED.reference_path,
                           analysis_mode = EXCLUDED.analysis_mode,
@@ -282,8 +320,11 @@ class SupabaseStore:
             cursor.execute(
                 """
                 SELECT id, track_name, display_name, genre, created_at,
-                       updated_at, chat_history_json, share_enabled
-                FROM sessions WHERE user_id = %s ORDER BY updated_at DESC
+                       updated_at, last_message_at, chat_history_json,
+                       share_enabled
+                FROM sessions
+                WHERE user_id = %s
+                ORDER BY last_message_at DESC, id DESC
                 LIMIT %s OFFSET %s
                 """,
                 (owner_id, limit, offset),
@@ -304,6 +345,9 @@ class SupabaseStore:
                 "genre": row["genre"],
                 "created_at": row["created_at"].isoformat(),
                 "updated_at": row["updated_at"].isoformat(),
+                "last_message_at": normalize_activity_timestamp(
+                    row.get("last_message_at") or row["created_at"]
+                ),
                 "latest_answer": latest,
                 "share_enabled": bool(row["share_enabled"]),
             })

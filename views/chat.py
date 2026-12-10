@@ -107,8 +107,8 @@ def _has_non_welcome_messages(chat_history):
     )
 
 
-def _chat_history_container_key(session_id, chat_history):
-    return f"chat_history_{session_id or 'new'}_{len(chat_history)}"
+def _chat_history_container_key(session_id):
+    return f"chat_history_{session_id or 'new'}"
 
 
 def _analysis_context_entries(dsp_context):
@@ -486,7 +486,7 @@ def render_chat(
 
     chat_box = st.container(
         height=820,
-        key=_chat_history_container_key(session_id, chat_history),
+        key=_chat_history_container_key(session_id),
     )
     with chat_box:
         for message in chat_history:

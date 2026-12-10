@@ -203,7 +203,7 @@ def _render_session_list(page_size=50):
 
         with st.container(key=f"session_row_{session_id}"):
             is_active = session_id == st.session_state.session_id
-            label_col, menu_col = st.columns([0.88, 0.12], gap="small")
+            label_col, menu_col = st.columns([0.84, 0.16], gap="small")
             if label_col.button(
                 f"{'📍 ' if is_active else ''}{session_name}",
                 key=f"open_session_{session_id}",
@@ -214,7 +214,7 @@ def _render_session_list(page_size=50):
                 _activate_session(session_id)
 
             with menu_col.popover(
-                "⋯",
+                "Действия с сессией",
                 help="Действия с сессией",
                 use_container_width=True,
                 key=f"session_actions_{session_id}",

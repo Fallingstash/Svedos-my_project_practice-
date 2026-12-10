@@ -18,15 +18,17 @@ class RerunRequested(Exception):
 
 
 class FakeColumn:
-    def __init__(self, clicked_keys, popover_keys):
+    def __init__(self, clicked_keys, popover_keys, popover_labels):
         self.clicked_keys = clicked_keys
         self.popover_keys = popover_keys
+        self.popover_labels = popover_labels
 
     def button(self, _label, key=None, **_kwargs):
         return key in self.clicked_keys
 
-    def popover(self, *_args, **kwargs):
+    def popover(self, label, **kwargs):
         self.popover_keys.append(kwargs.get("key"))
+        self.popover_labels.append(label)
         return nullcontext()
 
 
@@ -58,11 +60,12 @@ class SessionListTests(unittest.TestCase):
         ]
         self.button_calls = []
         self.popover_keys = []
+        self.popover_labels = []
 
     def render_list(self, clicked_keys):
         columns = [
-            FakeColumn(clicked_keys, self.popover_keys),
-            FakeColumn(clicked_keys, self.popover_keys),
+            FakeColumn(clicked_keys, self.popover_keys, self.popover_labels),
+            FakeColumn(clicked_keys, self.popover_keys, self.popover_labels),
         ]
 
         def global_button(_label, **kwargs):
@@ -128,6 +131,10 @@ class SessionListTests(unittest.TestCase):
         self.assertEqual(
             self.popover_keys,
             ["session_actions_session-1", "session_actions_session-2"],
+        )
+        self.assertEqual(
+            self.popover_labels,
+            ["Действия с сессией", "Действия с сессией"],
         )
 
     def test_delete_menu_action_only_opens_confirmation(self):

@@ -3,12 +3,16 @@ import json
 import sqlite3
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import time
 
 from utils.config import RATE_LIMIT_SECONDS
 from utils.config import get_storage_backend
+from utils.session_activity import (
+    last_message_activity_at,
+    legacy_last_message_activity_at,
+)
 
 DATA_DIRECTORY = (
     Path(os.environ["SVEDOS_DATA_DIR"]).expanduser().resolve()
@@ -39,6 +43,7 @@ def _connect():
             genre TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            last_message_at TEXT,
             track_path TEXT NOT NULL,
             reference_path TEXT,
             analysis_mode TEXT NOT NULL DEFAULT 'master',
@@ -67,6 +72,7 @@ def _connect():
         ("user_id", "TEXT"),
         ("display_name", "TEXT NOT NULL DEFAULT ''"),
         ("analysis_mode", "TEXT NOT NULL DEFAULT 'master'"),
+        ("last_message_at", "TEXT"),
         ("beat_path", "TEXT"),
         ("vocal_path", "TEXT"),
         ("vibe_description", "TEXT NOT NULL DEFAULT ''"),
@@ -90,6 +96,25 @@ def _connect():
                 if "duplicate column name" not in str(error).lower():
                     raise
             existing_columns.add(column_name)
+    legacy_activity_rows = connection.execute(
+        """
+        SELECT id, created_at, updated_at, chat_history_json
+        FROM sessions
+        WHERE last_message_at IS NULL
+        """
+    ).fetchall()
+    for row in legacy_activity_rows:
+        connection.execute(
+            "UPDATE sessions SET last_message_at = ? WHERE id = ?",
+            (
+                legacy_last_message_activity_at(
+                    json.loads(row["chat_history_json"]),
+                    row["created_at"],
+                    row["updated_at"],
+                ),
+                row["id"],
+            ),
+        )
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS message_feedback (
@@ -225,20 +250,43 @@ def save_session(session, owner_id=None):
             in Path(item["object_key"]).resolve().parents
         ):
             raise PermissionError("Файл не принадлежит этой локальной сессии.")
-    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    activity_now = datetime.now(timezone.utc)
+    now = activity_now.astimezone().isoformat(timespec="seconds")
     connection = _connect()
     try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            """
+            SELECT chat_history_json, last_message_at
+            FROM sessions WHERE id = ? AND user_id = ?
+            """,
+            (session["id"], owner_id),
+        ).fetchone()
+        previous_history = (
+            json.loads(existing["chat_history_json"])
+            if existing is not None
+            else None
+        )
+        chat_history = session.get("chat_history", [])
+        last_message_at = last_message_activity_at(
+            previous_history,
+            chat_history,
+            existing["last_message_at"] if existing is not None else None,
+            session.get("created_at", now),
+            activity_now,
+        )
         cursor = connection.execute(
             """
             INSERT INTO sessions (
-                id, user_id, track_name, display_name, genre, created_at, updated_at,
-                track_path, reference_path, analysis_mode, beat_path, vocal_path,
-                segments_json, chat_history_json, vibe_description,
+                id, user_id, track_name, display_name, genre, created_at,
+                updated_at, last_message_at, track_path, reference_path,
+                analysis_mode, beat_path, vocal_path, segments_json,
+                chat_history_json, vibe_description,
                 old_spectrum_json, old_frequencies_json, analysis_json,
                 context_summary,
                 context_summary_message_count
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 user_id = excluded.user_id,
                 track_name = excluded.track_name,
@@ -249,6 +297,7 @@ def save_session(session, owner_id=None):
                 END,
                 genre = excluded.genre,
                 updated_at = excluded.updated_at,
+                last_message_at = excluded.last_message_at,
                 track_path = excluded.track_path,
                 reference_path = excluded.reference_path,
                 analysis_mode = excluded.analysis_mode,
@@ -273,13 +322,14 @@ def save_session(session, owner_id=None):
                 session["genre"],
                 session.get("created_at", now),
                 now,
+                last_message_at,
                 session["track_path"],
                 session.get("reference_path"),
                 session.get("analysis_mode", "master"),
                 session.get("beat_path"),
                 session.get("vocal_path"),
                 json.dumps(session.get("segments", []), ensure_ascii=False),
-                json.dumps(session.get("chat_history", []), ensure_ascii=False),
+                json.dumps(chat_history, ensure_ascii=False),
                 session.get("vibe_description", ""),
                 (
                     json.dumps(session["old_spectrum"])
@@ -569,12 +619,12 @@ def list_sessions(user_id, limit=50, offset=0):
             rows = connection.execute(
                 """
                 SELECT id, track_name, display_name, genre, created_at,
-                       updated_at, track_path, reference_path, analysis_mode,
-                       beat_path, vocal_path, segments_json, chat_history_json,
-                       share_enabled
+                       updated_at, last_message_at, track_path,
+                       reference_path, analysis_mode, beat_path, vocal_path,
+                       segments_json, chat_history_json, share_enabled
                 FROM sessions
                 WHERE user_id = ?
-                ORDER BY updated_at DESC
+                ORDER BY last_message_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (user_id, limit, offset),
@@ -603,6 +653,7 @@ def list_sessions(user_id, limit=50, offset=0):
                 "genre": row["genre"],
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
+                "last_message_at": row["last_message_at"],
                 "latest_answer": latest_answer,
                 "share_enabled": bool(row["share_enabled"]),
             }
@@ -648,6 +699,7 @@ def _load_session(session_id, user_id):
         "genre": row["genre"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "last_message_at": row["last_message_at"],
         "track_path": row["track_path"],
         "reference_path": row["reference_path"],
         "analysis_mode": row["analysis_mode"],
