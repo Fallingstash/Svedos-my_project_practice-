@@ -194,6 +194,44 @@ class AudioUtilityTests(unittest.TestCase):
         self.assertEqual(third, fake_analysis)
         self.assertEqual(analyze.call_count, 2)
 
+    def test_same_filename_in_different_paths_never_shares_cached_analysis(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            first_path = Path(temporary_directory) / "first" / "mix.wav"
+            second_path = Path(temporary_directory) / "second" / "mix.wav"
+            first_path.parent.mkdir()
+            second_path.parent.mkdir()
+            first_path.write_bytes(b"first-file")
+            second_path.write_bytes(b"second-file")
+
+            with patch.object(
+                audioutils.sf,
+                "info",
+                return_value=SimpleNamespace(
+                    frames=1,
+                    channels=1,
+                    duration=1,
+                ),
+            ), patch.object(
+                audioutils.librosa,
+                "load",
+                side_effect=lambda path, **_: (
+                    np.array([0.1 if "first" in path else 0.9]),
+                    8000,
+                ),
+            ), patch.object(
+                audioutils,
+                "_analyze_audio",
+                side_effect=lambda audio, *_: {"sample": float(audio[0])},
+            ) as analyze:
+                audioutils._analyze_audio_cached.clear()
+                first = audioutils.analyze_audio_file(first_path)
+                second = audioutils.analyze_audio_file(second_path)
+                audioutils._analyze_audio_cached.clear()
+
+        self.assertEqual(first, {"sample": 0.1})
+        self.assertEqual(second, {"sample": 0.9})
+        self.assertEqual(analyze.call_count, 2)
+
     def test_segments_are_clipped_and_invalid_ranges_are_rejected(self):
         audio = np.zeros(10_000, dtype=float)
         clipped = audioutils._extract_segments(

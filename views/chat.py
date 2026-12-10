@@ -1,6 +1,7 @@
 import logging
 import math
 import time
+from uuid import uuid4
 
 import streamlit as st
 
@@ -8,7 +9,17 @@ from utils.aiutils import AIRequestError
 from utils.config import (
     MAX_CHAT_MESSAGE_CHARS,
     MESSAGE_LIMIT_MESSAGE,
+    SVEDOS_WELCOME_MESSAGE,
     get_message_limit,
+)
+from utils.audioutils import ANALYSIS_ALGORITHM_VERSION
+from utils.attachment_registry import (
+    analysis_status_for_attachment,
+    normalize_role,
+)
+from views.audio_context import (
+    ATTACHMENT_ROLE_LABELS,
+    render_turn_audio_analytics,
 )
 from utils.pending_ai import (
     REQUEST_MARKER,
@@ -25,6 +36,81 @@ from utils.timing import record_timing
 logger = logging.getLogger(__name__)
 
 
+def ensure_new_session_welcome(
+    chat_history,
+    is_new_session,
+    welcome_message=SVEDOS_WELCOME_MESSAGE,
+):
+    if is_new_session and not chat_history:
+        chat_history.append(
+            {
+                "role": "assistant",
+                "content": welcome_message,
+                "_svedos_welcome": True,
+            }
+        )
+        return True
+    return False
+
+
+def _assistant_analysis_file_ids(message, chat_history):
+    analysis_snapshot = message.get("_svedos_analysis_snapshot")
+    if isinstance(analysis_snapshot, list):
+        return list(
+            dict.fromkeys(
+                item.get("file_id")
+                for item in analysis_snapshot
+                if isinstance(item, dict) and item.get("file_id")
+            )
+        )
+
+    file_ids = message.get("_svedos_analysis_file_ids")
+    if isinstance(file_ids, list):
+        return list(dict.fromkeys(file_id for file_id in file_ids if file_id))
+
+    request_id = message.get("_svedos_request_id")
+    if not request_id:
+        return []
+    request_message = next(
+        (
+            item
+            for item in chat_history
+            if item.get("role") == "user"
+            and isinstance(item.get(REQUEST_MARKER), dict)
+            and item[REQUEST_MARKER].get("id") == request_id
+        ),
+        None,
+    )
+    if request_message is None:
+        return []
+    attachments = request_message.get("_svedos_attachments", [])
+    if not isinstance(attachments, list):
+        attachments = request_message.get(REQUEST_MARKER, {}).get(
+            "attachments_snapshot",
+            [],
+        )
+    return list(
+        dict.fromkeys(
+            attachment.get("file_id")
+            for attachment in attachments
+            if isinstance(attachment, dict) and attachment.get("file_id")
+        )
+    )
+
+
+def _has_non_welcome_messages(chat_history):
+    return any(
+        message.get("role") in {"user", "assistant"}
+        and not message.get("_svedos_welcome")
+        for message in chat_history
+        if isinstance(message, dict)
+    )
+
+
+def _chat_history_container_key(session_id, chat_history):
+    return f"chat_history_{session_id or 'new'}_{len(chat_history)}"
+
+
 def _analysis_context_entries(dsp_context):
     if not isinstance(dsp_context, dict):
         return []
@@ -39,17 +125,29 @@ def _analysis_context_entries(dsp_context):
         "stereo_width_pct": "Стерео-ширина",
         "stereo_width_db": "Стерео-ширина, дБ",
         "phase_correlation": "Фазовая корреляция",
+        "frequency_bands_db": "Энергия частотных полос",
         "spectralcentroid": "Спектральный центроид",
         "short_term_lufs_variance": "Разброс краткосрочной громкости",
     }
     units = dsp_context.get("metric_units", {})
     entries = []
-    for role, source in dsp_context.get("sources", {}).items():
+    profile_sources = dsp_context.get("profiles")
+    if not isinstance(profile_sources, list):
+        profile_sources = [
+            {"role": role, **source}
+            for role, source in dsp_context.get("sources", {}).items()
+            if isinstance(source, dict)
+        ]
+    for source in profile_sources:
         if not isinstance(source, dict):
             continue
+        role = source.get("role", "unknown")
         data = source.get("metrics")
         if not isinstance(data, dict):
-            continue
+            data = {}
+        source_units = source.get("metric_units")
+        if not isinstance(source_units, dict):
+            source_units = units
         metric_rows = []
         for key, label in metric_names.items():
             if key not in data:
@@ -60,7 +158,7 @@ def _analysis_context_entries(dsp_context):
                     {
                         "label": label,
                         "value": f"{float(value):.2f}",
-                        "unit": units.get(key, ""),
+                        "unit": source_units.get(key, ""),
                     }
                 )
             elif value is None:
@@ -89,7 +187,7 @@ def _analysis_context_entries(dsp_context):
                         )
                     )
                     or "выраженных пиков не найдено",
-                    "unit": units.get("top_peaks", ""),
+                    "unit": source_units.get("top_peaks", ""),
                 }
             )
 
@@ -100,9 +198,25 @@ def _analysis_context_entries(dsp_context):
                     "master": "Мастер-трек",
                     "beat": "Бит",
                     "vocal": "Вокал",
+                    "reference": "Референс",
+                    "track": "Мой трек",
+                    "stem": "Отдельный стем",
                 }.get(role, role),
-                "filename": source.get("file_name") or "файл без имени",
+                "filename": (
+                    source.get("file_name")
+                    or source.get("filename")
+                    or "файл без имени"
+                ),
                 "sha256": source.get("file_id"),
+                "analysis_status": source.get(
+                    "analysis_status",
+                    "completed",
+                ),
+                "algorithm_version": source.get(
+                    "algorithm_version",
+                    dsp_context.get("analysis_algorithm_version"),
+                ),
+                "error": source.get("error"),
                 "metrics": metric_rows,
                 "segments": segments if isinstance(segments, list) else [],
             }
@@ -132,6 +246,12 @@ def _render_analysis_context(dsp_context):
             st.markdown(
                 f"**{entry['role']}** · {entry['filename']}{suffix}"
             )
+            st.caption(
+                f"Состояние: {entry['analysis_status']} · "
+                f"Алгоритм: {entry['algorithm_version']}"
+            )
+            if entry["error"]:
+                st.error(entry["error"])
             if entry["metrics"]:
                 for metric in entry["metrics"]:
                     st.caption(
@@ -254,7 +374,7 @@ def render_chat(
     save_history=None,
     session_id=None,
     dsp_context=None,
-    show_analysis_context=True,
+    show_analysis_context=False,
 ):
     history_started_at = time.perf_counter()
     readonly_mode = st.session_state.get("readonly_mode", False)
@@ -263,7 +383,13 @@ def render_chat(
     if "pendingai_payload" not in st.session_state:
         st.session_state.pendingai_payload = None
 
-    st.subheader(f"💬 ИИ-Наставник (Жанр: {genre})")
+    st.subheader("Svedos · Музыкальный помощник")
+    if not chat_history:
+        st.caption(
+            "Например: «Хочу добиться определённого звучания», "
+            "«после сведения бит потерял ударность» или "
+            "«помоги начать сведение»."
+        )
     if show_analysis_context:
         _render_analysis_context(dsp_context)
     logger.info(
@@ -284,15 +410,16 @@ def render_chat(
     remaining_messages = max(0, message_limit - used_messages)
     remaining_percent = round(remaining_messages / message_limit * 100)
     message_limit_reached = remaining_messages == 0
-    consolidate_clicked = st.button(
-        "📘 Закрепить знания",
-        disabled=(
-            not chat_history
-            or message_limit_reached
-            or st.session_state.pendingai_request
-            or readonly_mode
+    latest_analytics_message = next(
+        (
+            message
+            for message in reversed(chat_history)
+            if (
+                message.get("role") == "assistant"
+                and _assistant_analysis_file_ids(message, chat_history)
+            )
         ),
-        use_container_width=True,
+        None,
     )
 
     if st.session_state.get("pendingai_error"):
@@ -357,14 +484,10 @@ def render_chat(
                 ):
                     st.rerun()
 
-    if message_limit_reached:
-        st.warning(
-            f"{MESSAGE_LIMIT_MESSAGE} "
-            "Использовано 10 из 10 сообщений этой сессии. "
-            "Новая платная версия пока недоступна; оплата не подключена."
-        )
-
-    chat_box = st.container(height=600)
+    chat_box = st.container(
+        height=720,
+        key=_chat_history_container_key(session_id, chat_history),
+    )
     with chat_box:
         for message in chat_history:
             if message["role"] == "system":
@@ -374,7 +497,90 @@ def render_chat(
                 continue
             with st.chat_message(message["role"]):
                 st.write(message["content"])
+                attachment_snapshot = message.get("_svedos_attachments")
+                if isinstance(attachment_snapshot, list) and attachment_snapshot:
+                    for attachment in attachment_snapshot:
+                        registry_attachment = next(
+                            (
+                                item
+                                for item in st.session_state.get(
+                                    "attachment_registry", []
+                                )
+                                if item.get("file_id")
+                                == attachment.get("file_id")
+                            ),
+                            attachment,
+                        )
+                        role = normalize_role(
+                            registry_attachment.get("role")
+                        )
+                        role_label = ATTACHMENT_ROLE_LABELS.get(
+                            role,
+                            ATTACHMENT_ROLE_LABELS["unknown"],
+                        )
+                        active_ids = st.session_state.get(
+                            "active_attachment_ids",
+                            [],
+                        )
+                        if (
+                            isinstance(active_ids, list)
+                            and registry_attachment.get("file_id") in active_ids
+                        ):
+                            analysis_status = analysis_status_for_attachment(
+                                registry_attachment,
+                                st.session_state.get(
+                                    "attachment_analysis_profiles", {}
+                                ),
+                                ANALYSIS_ALGORITHM_VERSION,
+                            )
+                            st.caption(
+                                f"📎 {attachment.get('name', 'Аудиофайл')} · "
+                                f"{role_label} · {analysis_status}"
+                            )
+                        else:
+                            analysis_status = analysis_status_for_attachment(
+                                registry_attachment,
+                                st.session_state.get(
+                                    "attachment_analysis_profiles", {}
+                                ),
+                                ANALYSIS_ALGORITHM_VERSION,
+                            )
+                            st.caption(
+                                f"📎 {attachment.get('name', 'Аудиофайл')} · "
+                                f"{role_label} · {analysis_status} · "
+                                "не используется в текущем контексте"
+                            )
+                if message["role"] == "assistant":
+                    analysis_file_ids = _assistant_analysis_file_ids(
+                        message,
+                        chat_history,
+                    )
+                    render_turn_audio_analytics(
+                        analysis_file_ids,
+                        save_history=save_history,
+                        session_id=session_id,
+                        request_id=message.get("_svedos_request_id"),
+                        analysis_snapshot=message.get(
+                            "_svedos_analysis_snapshot"
+                        ),
+                        previous_master_snapshot=message.get(
+                            "_svedos_analysis_previous_master_profile"
+                        ),
+                        allow_file_management=(
+                            message is latest_analytics_message
+                        ),
+                    )
                 request_marker = message.get(REQUEST_MARKER)
+                if isinstance(request_marker, dict) and request_marker.get(
+                    "status"
+                ) in {"preparing", "queued", "processing"}:
+                    st.caption(
+                        {
+                            "preparing": "Подготавливаю вложения…",
+                            "queued": "В очереди на анализ…",
+                            "processing": "Анализирую…",
+                        }[request_marker["status"]]
+                    )
                 if (
                     isinstance(request_marker, dict)
                     and request_marker.get("status") == "abandoned"
@@ -382,6 +588,7 @@ def render_chat(
                     st.caption(
                         "Запрос сохранён в истории, но не отправлен повторно."
                     )
+    draft_message_placeholder = st.empty()
     record_timing("chat_history_render", history_started_at)
 
     if st.session_state.pendingai_request:
@@ -391,11 +598,6 @@ def render_chat(
         _process_pending_request(chat_history, process_pending_request, save_history)
 
     controls_started_at = time.perf_counter()
-    st.progress(
-        remaining_percent / 100,
-        text=f"Использовано {used_messages} из {message_limit} сообщений "
-        "(бесплатный лимит)",
-    )
     attached_metrics = st.session_state.setdefault("attachedmetrics", [])
     if attached_metrics and not readonly_mode:
         attached_columns = st.columns(min(len(attached_metrics), 4))
@@ -409,28 +611,89 @@ def render_chat(
                 attached_metrics.remove(metric_name)
                 st.rerun()
 
-    user_question = st.chat_input(
-        "Задай вопрос...",
-        max_chars=MAX_CHAT_MESSAGE_CHARS,
-        disabled=(
-            message_limit_reached
-            or readonly_mode
-            or bool(st.session_state.get("pendingai_payload"))
-        ),
-    )
-
-    settings_clicked = st.button(
-        "⚙️ Настройки трека",
-        key="chat_settings_button",
-        use_container_width=True,
-        disabled=readonly_mode,
-    )
+    with st.container(key="svedos_composer"):
+        chat_input = st.chat_input(
+            "Опиши звучание, проблему или то, что хочешь попробовать...",
+            max_chars=MAX_CHAT_MESSAGE_CHARS,
+            accept_file="multiple",
+            file_type=["wav", "mp3", "flac", "m4a", "ogg", "aac"],
+            key=f"chat_composer_{st.session_state.get('chat_upload_generation', 0)}",
+            disabled=(
+                message_limit_reached
+                or readonly_mode
+                or bool(st.session_state.get("pendingai_payload"))
+            ),
+        )
+        action_col, limit_col = st.columns([1, 2])
+        consolidate_clicked = action_col.button(
+            "Закрепить знания",
+            disabled=(
+                not _has_non_welcome_messages(chat_history)
+                or message_limit_reached
+                or st.session_state.pendingai_request
+                or readonly_mode
+            ),
+            type="secondary",
+        )
+        limit_col.caption(
+            f"Лимит: {used_messages}/{message_limit} сообщений · "
+            f"осталось {remaining_percent}%"
+        )
 
     record_timing("chat_controls_render", controls_started_at)
-    if settings_clicked:
-        return {"action": "settings"}
     if consolidate_clicked:
         return {"action": "consolidate"}
-    if user_question:
-        return {"action": "send", "question": user_question}
+    if chat_input:
+        if isinstance(chat_input, str):
+            user_question = chat_input
+            uploaded_files = []
+        elif isinstance(chat_input, dict):
+            user_question = str(chat_input.get("text") or "")
+            uploaded_files = list(chat_input.get("files") or [])
+        else:
+            user_question = str(getattr(chat_input, "text", "") or "")
+            uploaded_files = list(getattr(chat_input, "files", []) or [])
+        if not user_question.strip() and uploaded_files:
+            user_question = "Проанализируй прикреплённый аудиофайл."
+        request_id = str(uuid4())
+        attachment_drafts = [
+            {
+                "file_id": str(uuid4()),
+                "name": uploaded_file.name,
+                "role": "unknown",
+                "upload_status": "подготовка",
+                "analysis_status": "ожидает анализа",
+            }
+            for uploaded_file in uploaded_files
+        ]
+        draft_message = {
+            "role": "user",
+            "content": user_question,
+            REQUEST_MARKER: {
+                "id": request_id,
+                "session_id": session_id,
+                "kind": "chat",
+                "question": user_question,
+                "status": "preparing",
+                "attempt": 1,
+                "attachments_snapshot": attachment_drafts,
+            },
+            "_svedos_attachments": attachment_drafts,
+        }
+        chat_history.append(draft_message)
+        with draft_message_placeholder.container():
+            with st.chat_message("user"):
+                st.write(user_question)
+                for attachment in attachment_drafts:
+                    st.caption(
+                        f"📎 {attachment['name']} · загрузка..."
+                    )
+                st.caption("Сообщение отправлено · готовлю анализ")
+        return {
+            "action": "send",
+            "question": user_question,
+            "attachments": uploaded_files or [],
+            "request_id": request_id,
+            "attachments_snapshot": attachment_drafts,
+        }
     return None

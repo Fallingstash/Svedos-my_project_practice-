@@ -2,6 +2,7 @@ import logging
 import random
 import math
 import tempfile
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,7 @@ from utils.config import (
     MAX_UPLOAD_SIZE_BYTES,
     SUPPORTED_AUDIO_EXTENSIONS,
     UPLOAD_TOO_LARGE_MESSAGE,
+    SVEDOS_WELCOME_MESSAGE,
 )
 from utils.aiutils import (
     AIRequestError,
@@ -35,7 +37,26 @@ from utils.audioutils import (
     is_sha256,
     remember_audio_sha256,
 )
-from utils.dsp_context import build_structured_analysis_metrics
+from utils.dsp_context import (
+    build_active_attachment_context,
+    build_structured_analysis_metrics,
+)
+from utils.attachment_registry import (
+    activate_attachment,
+    active_attachment_records,
+    analysis_profile_matches,
+    apply_chat_attachments as register_chat_attachments,
+    normalize_role,
+    remove_active_attachment,
+    restore_attachment_file_ids,
+    resolve_restored_active_attachment_ids,
+    resolve_analysis_paths,
+    session_has_analysis_source,
+)
+from utils.attachment_profiles import (
+    analyze_after_initial_session_persist,
+    analyze_attachment_profiles,
+)
 from utils.session_store import (
     allow_ai_request,
     load_shared_session,
@@ -69,12 +90,12 @@ from utils.pending_ai import (
     restore_pending_ai_request,
     resume_queued_ai_request,
 )
+from utils.intent_memory import rebuild_intent_memory, update_intent_memory
 from utils.onboarding_lifecycle import (
     begin_onboarding_action,
     finish_onboarding_action,
 )
-from views.chat import render_chat
-from views.graph import render_graph
+from views.chat import ensure_new_session_welcome, render_chat
 from views.onboarding import render_onboarding
 from views.settings import render_settings
 from views.sidebar import render_sidebar
@@ -129,6 +150,13 @@ SESSION_DEFAULTS = {
     "audio_runtime_cache": {},
     "audio_hash_cache": {},
     "audio_temp_dir": None,
+    "intent_memory": {},
+    "file_roles": {},
+    "attachment_registry": [],
+    "attachment_analysis_profiles": {},
+    "active_attachment_ids": [],
+    "pending_chat_attachments": [],
+    "pending_chat_attachment_drafts": [],
 }
 _COOKIE_MANAGER_LOADING = {"__svedos_cookie_manager_loading__": True}
 for key, default in SESSION_DEFAULTS.items():
@@ -201,14 +229,91 @@ if not st.session_state.user_id:
 st.markdown(
     """
     <style>
-        .block-container { padding-top: 2rem; }
-        h1 { margin-bottom: 40px; }
-        [data-testid="column"] { padding: 0 5px !important; }
+        [data-testid="stMain"] {
+            overflow: hidden;
+        }
+        [data-testid="stMainBlockContainer"] {
+            max-width: 920px;
+            margin: 0 auto;
+            height: 100dvh;
+            min-height: 0;
+            box-sizing: border-box;
+            overflow: hidden;
+            padding-top: 48px;
+            padding-bottom: 12px;
+            padding-left: 1rem;
+            padding-right: 1rem;
+        }
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {
+            height: calc(100dvh - 48px);
+            min-height: 0;
+        }
+        [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
+            height: min(720px, max(0px, calc(100dvh - 300px))) !important;
+            min-height: 0;
+            flex: 0 1 auto !important;
+        }
+        [class*="st-key-chat_history_"] {
+            height: 100%;
+            min-height: 0;
+        }
+        [data-testid="stSidebar"] {
+            min-width: 260px;
+        }
+        [data-testid="stSidebarCollapseButton"],
+        [data-testid="stExpandSidebarButton"] {
+            position: fixed !important;
+            left: 1rem !important;
+            top: 1rem !important;
+            z-index: 1002 !important;
+        }
+        [data-testid="stMainBlockContainer"] h3 {
+            margin-top: 0.2rem;
+            margin-bottom: 0.6rem;
+            font-size: 1.25rem;
+            line-height: 1.35;
+        }
+        .st-key-svedos_composer {
+            width: 100%;
+            max-width: 920px;
+            margin-left: auto;
+            margin-right: auto;
+        }
+        .st-key-svedos_composer [data-testid="stChatInput"] {
+            width: 100%;
+            max-width: 100%;
+        }
+        .st-key-svedos_composer [data-testid="stHorizontalBlock"] {
+            align-items: center;
+        }
+        [data-testid="stChatMessage"] {
+            width: 100%;
+            max-width: 800px;
+            margin-left: auto;
+            margin-right: auto;
+            overflow-wrap: anywhere;
+        }
+        [class*="st-key-chat_history_"] [data-testid="stVerticalBlockBorderWrapper"] {
+            border: 0;
+            box-shadow: none;
+        }
+        @media (max-width: 900px) {
+            [data-testid="stMainBlockContainer"] {
+                max-width: 100%;
+                padding-left: 0.5rem;
+                padding-right: 0.5rem;
+            }
+            [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
+                height: min(720px, max(0px, calc(100dvh - 420px))) !important;
+            }
+            .st-key-svedos_composer {
+                max-width: 100%;
+            }
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
-st.title("🎧 Svedos")
 
 
 def analysis_segments():
@@ -230,6 +335,35 @@ def _json_safe(value):
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+def _active_attachment_profiles():
+    roles_by_file_id = {
+        attachment.get("file_id"): normalize_role(attachment.get("role"))
+        for attachment in active_attachment_records(st.session_state)
+    }
+    return {
+        file_id: profile
+        for file_id, profile in st.session_state.get(
+            "attachment_analysis_profiles",
+            {},
+        ).items()
+        if (
+            isinstance(profile, dict)
+            and file_id in roles_by_file_id
+            and roles_by_file_id[file_id] != "unknown"
+            and normalize_role(profile.get("role"))
+            == roles_by_file_id[file_id]
+        )
+    }
+
+
+def _attachment_file_id_map():
+    return {
+        item["object_key"]: item["file_id"]
+        for item in st.session_state.get("file_metadata", [])
+        if item.get("object_key") and item.get("file_id")
+    }
 
 
 def _analysis_snapshot(audio_data, stem_data, source_files):
@@ -265,16 +399,33 @@ def _analysis_snapshot(audio_data, stem_data, source_files):
     snapshot["analysis_mode"] = st.session_state.analysis_mode
     snapshot["analysis_segments"] = _json_safe(analysis_segments())
     snapshot["source_files"] = source_files
+    snapshot["attachment_profiles"] = _json_safe(
+        st.session_state.get("attachment_analysis_profiles", {})
+    )
+    snapshot["active_attachment_ids"] = list(
+        st.session_state.get("active_attachment_ids", [])
+    )
+    snapshot["attachment_file_ids"] = _attachment_file_id_map()
+    existing_snapshot = (
+        st.session_state.get("analysis_data")
+        if isinstance(st.session_state.get("analysis_data"), dict)
+        else {}
+    )
+    if isinstance(existing_snapshot.get("previous_master_profile"), dict):
+        snapshot["previous_master_profile"] = _json_safe(
+            existing_snapshot["previous_master_profile"]
+        )
     if stem_data:
         snapshot["stems"] = _json_safe(stem_data)
     return snapshot
 
 
-def _remember_audio_hash(path, object_key, digest):
+def _remember_audio_hash(path, object_key, digest, session_state=None):
+    session_state = session_state or st.session_state
     cache_key = object_key or str(Path(path).resolve())
     remember_audio_sha256(
         path,
-        st.session_state.audio_hash_cache,
+        session_state.audio_hash_cache,
         cache_key,
         digest,
     )
@@ -294,20 +445,280 @@ def _cached_audio_hash(path, object_key, metadata):
     return digest
 
 
+def _registered_attachment_sources():
+    state = st.session_state
+    sources = []
+    path_fields = {
+        "track": ("track_path", "file_path"),
+        "reference": ("reference_path", "ref_path"),
+        "beat": ("beat_path", "beat_path"),
+        "vocal": ("vocal_path", "vocal_path"),
+    }
+    for attachment in state.get("attachment_registry", []):
+        role = normalize_role(attachment.get("role"))
+        object_key = attachment.get("object_key")
+        if (
+            role not in {"track", "reference", "beat", "vocal", "stem"}
+            or not object_key
+            or attachment.get("upload_status") != "сохранён"
+        ):
+            continue
+
+        metadata = next(
+            (
+                item
+                for item in state.get("file_metadata", [])
+                if item.get("object_key") == object_key
+            ),
+            {},
+        )
+        file_id = (
+            attachment.get("file_id")
+            or metadata.get("file_id")
+            or object_key
+        )
+        attachment["file_id"] = file_id
+        attachment["role"] = role
+        metadata["file_id"] = file_id
+        metadata["role"] = role
+        metadata["original_name"] = (
+            metadata.get("original_name")
+            or attachment.get("name")
+            or "Аудиофайл"
+        )
+        try:
+            path = state.get("audio_runtime_cache", {}).get(object_key)
+            if not path or not Path(path).is_file():
+                path = None
+                if role in path_fields:
+                    field, state_path = path_fields[role]
+                    if state.get("file_refs", {}).get(field) == object_key:
+                        candidate = state.get(state_path)
+                        if candidate and Path(candidate).is_file():
+                            path = candidate
+                if path is None:
+                    path = _session_audio_path(
+                        state.get("session_id"),
+                        "attachment",
+                        object_key,
+                        state.get("share_token"),
+                    )
+        except (
+            AudioStorageError,
+            PermissionError,
+            OSError,
+            RuntimeError,
+            ValueError,
+        ) as error:
+            attachment["sha256"] = metadata.get("sha256")
+            sources.append(
+                {
+                    "file_id": file_id,
+                    "filename": (
+                        metadata["original_name"]
+                    ),
+                    "role": role,
+                    "object_key": object_key,
+                    "sha256": metadata.get("sha256"),
+                    "path": None,
+                    "metadata": metadata,
+                    "error": str(error),
+                }
+            )
+            continue
+        try:
+            digest = _cached_audio_hash(path, object_key, metadata)
+        except (OSError, ValueError) as error:
+            attachment["sha256"] = metadata.get("sha256")
+            sources.append(
+                {
+                    "file_id": file_id,
+                    "filename": (
+                        metadata.get("original_name")
+                        or attachment.get("name")
+                        or Path(path).name
+                    ),
+                    "role": role,
+                    "object_key": object_key,
+                    "sha256": metadata.get("sha256"),
+                    "path": path,
+                    "metadata": metadata,
+                    "error": str(error),
+                }
+            )
+            continue
+        metadata["file_id"] = file_id
+        metadata["role"] = role
+        metadata["original_name"] = (
+            metadata.get("original_name")
+            or attachment.get("name")
+            or Path(path).name
+        )
+        attachment["sha256"] = digest
+        sources.append(
+            {
+                "file_id": file_id,
+                "filename": metadata["original_name"],
+                "role": role,
+                "object_key": object_key,
+                "sha256": digest,
+                "path": path,
+                "metadata": metadata,
+            }
+        )
+    return sources
+
+
+def _persisted_profile_result(source):
+    snapshot = st.session_state.get("analysis_data")
+    if not isinstance(snapshot, dict):
+        return None
+    if snapshot.get("analysis_algorithm_version") != ANALYSIS_ALGORITHM_VERSION:
+        return None
+    role = source["role"]
+    expected_segments = (
+        []
+        if role == "reference"
+        else _json_safe(analysis_segments())
+    )
+    if snapshot.get("analysis_segments") != expected_segments:
+        return None
+    source_role = {
+        "track": "master",
+        "beat": "beat",
+        "vocal": "vocal",
+    }.get(role)
+    if not source_role:
+        return None
+    snapshot_sources = snapshot.get("source_files")
+    if not isinstance(snapshot_sources, dict):
+        return None
+    file_info = snapshot_sources.get(source_role)
+    if (
+        not isinstance(file_info, dict)
+        or file_info.get("sha256") != source.get("sha256")
+    ):
+        return None
+    if role in {"beat", "vocal"}:
+        stem_result = snapshot.get("stems", {}).get(role)
+        return stem_result if isinstance(stem_result, dict) else None
+    excluded = {
+        "analysis_algorithm_version",
+        "analysis_mode",
+        "analysis_segments",
+        "source_files",
+        "stems",
+        "attachment_profiles",
+        "active_attachment_ids",
+        "attachment_file_ids",
+    }
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in excluded
+    }
+
+
+def _analyze_registered_attachments(persist_result=True, request_id=None):
+    state = st.session_state
+    profiles = state.setdefault("attachment_analysis_profiles", {})
+    sources = _registered_attachment_sources()
+    if request_id:
+        logger.info(
+            "Chat attachment lifecycle request_id=%s session_id=%s "
+            "stage=profile_analysis_started source_count=%s",
+            request_id,
+            state.get("session_id"),
+            len(sources),
+        )
+    changed = analyze_attachment_profiles(
+        sources,
+        profiles,
+        ANALYSIS_ALGORITHM_VERSION,
+        lambda role: (
+            []
+            if role == "reference"
+            else _json_safe(analysis_segments())
+        ),
+        lambda source, segments: _json_safe(
+            analyze_audio_file(
+                source["path"],
+                segments,
+                file_sha256=source["sha256"],
+            )
+        ),
+        lambda source, _: _persisted_profile_result(source),
+    )
+    if request_id:
+        profile_statuses = {}
+        for profile in profiles.values():
+            if isinstance(profile, dict):
+                status = profile.get("status", "unknown")
+                profile_statuses[status] = (
+                    profile_statuses.get(status, 0) + 1
+                )
+        logger.info(
+            "Chat attachment lifecycle request_id=%s session_id=%s "
+            "stage=profile_analysis_completed changed=%s statuses=%s",
+            request_id,
+            state.get("session_id"),
+            changed,
+            profile_statuses,
+        )
+    if not changed:
+        return
+
+    existing = state.get("analysis_data")
+    snapshot = deepcopy(existing) if isinstance(existing, dict) else {}
+    snapshot["attachment_profiles"] = _json_safe(profiles)
+    snapshot["active_attachment_ids"] = list(
+        state.get("active_attachment_ids", [])
+    )
+    snapshot["attachment_file_ids"] = _attachment_file_id_map()
+    state.analysis_data = snapshot
+    if (
+        persist_result
+        and not state.get("readonly_mode", False)
+        and state.get("session_id")
+    ):
+        try:
+            save_analysis(
+                state.session_id,
+                state.user_id,
+                snapshot,
+            )
+        except (RuntimeError, ValueError, OSError) as error:
+            logger.warning(
+                "Chat attachment lifecycle request_id=%s session_id=%s "
+                "stage=profile_persistence_failed error_type=%s",
+                request_id,
+                state.get("session_id"),
+                type(error).__name__,
+            )
+            st.error(
+                "Профили DSP готовы, но не удалось сохранить их в сессии: "
+                f"{error}"
+            )
+    elif not persist_result:
+        logger.info(
+            "Chat attachment lifecycle request_id=%s session_id=%s "
+            "stage=profile_persistence_deferred reason=session_not_saved",
+            request_id,
+            state.get("session_id"),
+        )
+
+
 @timed("file_context_and_hash")
 def _current_source_files():
-    if st.session_state.analysis_mode == "stems":
-        sources = (
-            ("beat", "beat_path", st.session_state.beat_path),
-            ("vocal", "vocal_path", st.session_state.vocal_path),
-        )
-    else:
-        sources = (("master", "track_path", st.session_state.file_path),)
+    try:
+        sources = resolve_analysis_paths(st.session_state)
+    except ValueError:
+        return {}
 
     source_files = {}
     for role, field, path in sources:
         if not path or not Path(path).is_file():
-            raise ValueError(f"Файл «{role}» для анализа не найден.")
+            return {}
         object_key = st.session_state.file_refs.get(field)
         metadata = next(
             (
@@ -320,15 +731,25 @@ def _current_source_files():
         )
         try:
             digest = _cached_audio_hash(path, object_key, metadata)
-        except OSError as error:
-            raise ValueError(
-                f"Не удалось проверить файл «{role}» перед анализом."
-            ) from error
+        except (OSError, ValueError):
+            return {}
         source_files[role] = {
             "name": metadata.get("original_name") or Path(path).name,
             "sha256": digest,
+            "file_id": metadata.get("file_id") or object_key or digest[:16],
         }
     return source_files
+
+
+def _snapshot_has_source_files(snapshot, source_files):
+    stored_sources = snapshot.get("source_files")
+    if not isinstance(stored_sources, dict) or stored_sources.keys() != source_files.keys():
+        return False
+    return all(
+        isinstance(stored_sources.get(role), dict)
+        and stored_sources[role].get("sha256") == source.get("sha256")
+        for role, source in source_files.items()
+    )
 
 
 def _analysis_matches_current_source(snapshot, source_files):
@@ -338,7 +759,7 @@ def _analysis_matches_current_source(snapshot, source_files):
         == ANALYSIS_ALGORITHM_VERSION
         and snapshot.get("analysis_mode") == st.session_state.analysis_mode
         and snapshot.get("analysis_segments") == _json_safe(analysis_segments())
-        and snapshot.get("source_files") == source_files
+        and _snapshot_has_source_files(snapshot, source_files)
         and "spectrum" in snapshot
         and "absolute_spectrum" in snapshot
         and "frequencies" in snapshot
@@ -349,18 +770,25 @@ def _analysis_matches_current_source(snapshot, source_files):
     )
 
 
-def _audio_temp_directory():
-    temporary_directory = st.session_state.get("audio_temp_dir")
+def _audio_temp_directory(session_state=None):
+    session_state = session_state or st.session_state
+    temporary_directory = session_state.get("audio_temp_dir")
     if temporary_directory is None:
         temporary_directory = tempfile.TemporaryDirectory(
             prefix="svedos-audio-"
         )
-        st.session_state.audio_temp_dir = temporary_directory
+        session_state.audio_temp_dir = temporary_directory
     return Path(temporary_directory.name)
 
 
 @timed("audio_upload_and_cache")
-def save_versioned_upload(uploaded_file, prefix):
+def save_versioned_upload(
+    uploaded_file,
+    prefix,
+    session_state=None,
+    activate=True,
+):
+    session_state = session_state or st.session_state
     extension = Path(uploaded_file.name).suffix.lower()
     content_type = str(getattr(uploaded_file, "type", "") or "").lower()
     if (
@@ -372,49 +800,129 @@ def save_versioned_upload(uploaded_file, prefix):
     if file_buffer.nbytes > MAX_UPLOAD_SIZE_BYTES:
         raise ValueError(UPLOAD_TOO_LARGE_MESSAGE)
 
-    if not st.session_state.session_id:
-        st.session_state.session_id = str(uuid4())
-        st.session_state.session_created_at = (
+    if not session_state.session_id:
+        session_state.session_id = str(uuid4())
+        session_state.session_created_at = (
             datetime.now().astimezone().isoformat(timespec="seconds")
         )
     try:
         object_key, metadata = save_audio_upload(
-            st.session_state.user_id,
-            st.session_state.session_id,
+            session_state.user_id,
+            session_state.session_id,
             uploaded_file,
             prefix,
         )
         if not any(
-            item["object_key"] == object_key
-            for item in st.session_state.file_metadata
+            item.get("object_key") == object_key
+            for item in session_state.file_metadata
         ):
-            st.session_state.file_metadata.append(metadata)
-        if object_key.startswith(f"{st.session_state.user_id}/"):
-            file_path = _audio_temp_directory() / (
+            session_state.file_metadata.append(metadata)
+        metadata_record = next(
+            item
+            for item in session_state.file_metadata
+            if item.get("object_key") == object_key
+        )
+        metadata_record["file_id"] = (
+            metadata_record.get("file_id") or uuid4().hex
+        )
+        metadata_record["role"] = normalize_role(prefix)
+        metadata_record["original_name"] = Path(uploaded_file.name).name
+        registry_record = next(
+            (
+                item
+                for item in session_state.get("attachment_registry", [])
+                if item.get("object_key") == object_key
+            ),
+            None,
+        )
+        if registry_record is None:
+            session_state.setdefault(
+                "attachment_registry", []
+            ).append(
+                {
+                    "file_id": metadata_record["file_id"],
+                    "name": metadata_record["original_name"],
+                    "role": metadata_record["role"],
+                    "sha256": metadata_record.get("sha256"),
+                    "object_key": object_key,
+                    "upload_status": "сохранён",
+                    "analysis_status": "ожидает анализа",
+                }
+            )
+        if object_key.startswith(f"{session_state.user_id}/"):
+            file_path = _audio_temp_directory(session_state) / (
                 f"{uuid4().hex}{extension}"
             )
             with file_path.open("xb") as audio_file:
                 audio_file.write(file_buffer)
-            st.session_state.audio_runtime_cache[object_key] = str(file_path)
+            session_state.audio_runtime_cache[object_key] = str(file_path)
             _remember_audio_hash(
                 file_path,
                 object_key,
-                metadata.get("sha256"),
+                metadata_record.get("sha256"),
+                session_state,
             )
+            if activate:
+                activate_attachment(
+                    session_state,
+                    metadata_record["file_id"],
+                )
             return str(file_path), object_key
-        _remember_audio_hash(object_key, object_key, metadata.get("sha256"))
+        _remember_audio_hash(
+            object_key,
+            object_key,
+            metadata_record.get("sha256"),
+            session_state,
+        )
+        if activate:
+            activate_attachment(
+                session_state,
+                metadata_record["file_id"],
+            )
         return object_key, object_key
     except (AudioStorageError, OSError) as error:
         st.error(f"Не удалось сохранить аудио: {error}")
         st.stop()
 
 
+def apply_chat_attachments(session_state, attachments, question):
+    return register_chat_attachments(
+        session_state,
+        attachments,
+        question,
+        lambda uploaded_file, prefix, state: save_versioned_upload(
+            uploaded_file,
+            prefix,
+            state,
+            activate=False,
+        ),
+        st.error,
+        st.warning,
+    )
+
+
 @timed("session_persist")
 def persist_current_session():
     if st.session_state.get("readonly_mode", False):
         return False
-    if not st.session_state.session_id or not st.session_state.file_path:
+    if not st.session_state.session_id:
         return False
+    if not st.session_state.track_name:
+        st.session_state.track_name = "Новый диалог"
+    if not st.session_state.display_name:
+        st.session_state.display_name = "Новый диалог"
+    analysis_data = (
+        deepcopy(st.session_state.analysis_data)
+        if isinstance(st.session_state.analysis_data, dict)
+        else None
+    )
+    active_attachment_ids = list(
+        st.session_state.get("active_attachment_ids", [])
+    )
+    if analysis_data is not None or active_attachment_ids:
+        analysis_data = analysis_data or {}
+        analysis_data["active_attachment_ids"] = active_attachment_ids
+        analysis_data["attachment_file_ids"] = _attachment_file_id_map()
     session_data = {
         "id": st.session_state.session_id,
         "user_id": st.session_state.user_id,
@@ -442,7 +950,7 @@ def persist_current_session():
         ),
         "segments": st.session_state.segments,
         "chat_history": st.session_state.chat_history,
-        "analysis_data": st.session_state.analysis_data,
+        "analysis_data": analysis_data,
         "context_summary": st.session_state.context_summary,
         "context_summary_message_count": (
             st.session_state.context_summary_message_count
@@ -537,6 +1045,41 @@ def _restore_session(session, readonly=False, share_token=None):
         "vocal_path": session["vocal_path"],
     }
     st.session_state.file_metadata = session.get("file_metadata", [])
+    st.session_state.chat_history = session.get("chat_history", [])
+    analysis_data = session.get("analysis_data")
+    saved_file_ids = (
+        analysis_data.get("attachment_file_ids", {})
+        if isinstance(analysis_data, dict)
+        else {}
+    )
+    restore_attachment_file_ids(
+        st.session_state.file_metadata,
+        st.session_state.chat_history,
+        saved_file_ids,
+    )
+    st.session_state.pending_chat_attachments = []
+    st.session_state.pending_chat_attachment_drafts = []
+    st.session_state.file_roles = {
+        item.get("object_key"): item.get("role")
+        for item in session.get("file_metadata", [])
+        if item.get("object_key") and item.get("role")
+    }
+    st.session_state.attachment_registry = [
+        {
+            "file_id": item.get("file_id") or item.get("object_key"),
+            "name": item.get("original_name"),
+            "role": item.get("role"),
+            "sha256": item.get("sha256"),
+            "object_key": item.get("object_key"),
+            "upload_status": "сохранён",
+            "analysis_status": (
+                "анализ завершён"
+                if session.get("analysis_data")
+                else "ожидает анализа"
+            ),
+        }
+        for item in session.get("file_metadata", [])
+    ]
     st.session_state.file_path = _session_audio_path(
         session["id"],
         "track_path",
@@ -561,10 +1104,80 @@ def _restore_session(session, readonly=False, share_token=None):
         session["vocal_path"],
         share_token,
     )
-    st.session_state.chat_history = session["chat_history"]
+    metadata_by_key = {
+        item.get("object_key"): item
+        for item in session.get("file_metadata", [])
+        if item.get("object_key")
+    }
+    for message in st.session_state.chat_history:
+        attachments = message.get("_svedos_attachments", [])
+        if not isinstance(attachments, list):
+            continue
+        for attachment in attachments:
+            metadata = metadata_by_key.get(attachment.get("object_key"))
+            if metadata is None:
+                continue
+            attachment["file_id"] = (
+                metadata.get("file_id")
+                or metadata.get("object_key")
+            )
+            attachment["role"] = metadata.get(
+                "role",
+                attachment.get("role"),
+            )
+            attachment["sha256"] = metadata.get("sha256")
     st.session_state.old_spectrum = session["old_spectrum"]
     st.session_state.old_frequencies = session["old_frequencies"]
-    st.session_state.analysis_data = session.get("analysis_data")
+    st.session_state.analysis_data = analysis_data
+    saved_profiles = (
+        st.session_state.analysis_data.get("attachment_profiles", {})
+        if isinstance(st.session_state.analysis_data, dict)
+        else {}
+    )
+    st.session_state.attachment_analysis_profiles = (
+        saved_profiles if isinstance(saved_profiles, dict) else {}
+    )
+    saved_active_ids = (
+        analysis_data.get("active_attachment_ids")
+        if isinstance(analysis_data, dict)
+        else None
+    )
+    selected_keys = {
+        object_key
+        for object_key in (
+            session.get("track_path"),
+            session.get("reference_path"),
+            session.get("beat_path"),
+            session.get("vocal_path"),
+        )
+        if object_key
+    }
+    latest_attachments = next(
+        (
+            message.get("_svedos_attachments", [])
+            for message in reversed(st.session_state.chat_history)
+            if message.get("role") == "user"
+            and message.get("_svedos_attachments")
+        ),
+        [],
+    )
+    if not isinstance(latest_attachments, list):
+        latest_attachments = []
+    st.session_state.active_attachment_ids = (
+        resolve_restored_active_attachment_ids(
+            saved_active_ids,
+            st.session_state.attachment_registry,
+            selected_keys,
+            [
+                attachment.get("file_id")
+                for attachment in latest_attachments
+                if isinstance(attachment, dict)
+            ],
+        )
+    )
+    st.session_state.intent_memory = rebuild_intent_memory(
+        st.session_state.chat_history
+    )
     st.session_state.context_summary = session.get("context_summary", "")
     st.session_state.context_summary_message_count = session.get(
         "context_summary_message_count",
@@ -575,7 +1188,9 @@ def _restore_session(session, readonly=False, share_token=None):
     st.session_state.recovery_mode = False
     st.session_state.recovery_token = None
     st.session_state.attachedmetrics = []
-    st.session_state.analyzed = True
+    st.session_state.analyzed = session_has_analysis_source(
+        st.session_state
+    )
     if not same_private_session or readonly:
         st.session_state.pendingai_request = False
         st.session_state.pendingai_payload = None
@@ -651,43 +1266,150 @@ def restore_session_from_url():
 
 @timed("reference_analysis")
 def get_reference_data():
-    reference_path = st.session_state.ref_path
-    if not reference_path:
+    reference_key = st.session_state.file_refs.get("reference_path")
+    if not reference_key:
         return None
-    if not Path(reference_path).is_file():
-        st.warning(
-            "Файл референса не найден; анализ основного трека продолжен без него."
-        )
-        st.session_state.ref_path = None
-        persist_current_session()
+    attachment = next(
+        (
+            item
+            for item in st.session_state.get("attachment_registry", [])
+            if item.get("object_key") == reference_key
+            and normalize_role(item.get("role")) == "reference"
+        ),
+        None,
+    )
+    if attachment is None:
         return None
-    try:
-        reference_key = st.session_state.file_refs.get("reference_path")
-        reference_metadata = next(
-            (
-                item
-                for item in st.session_state.file_metadata
-                if item.get("object_key") == reference_key
-                and item.get("role") == "reference"
-            ),
-            {},
-        )
-        return analyze_audio_file(
-            reference_path,
-            file_sha256=reference_metadata.get("sha256"),
-        )
-    except ValueError as error:
-        st.warning(
-            f"Референс не удалось прочитать; анализ продолжен без него. {error}"
-        )
-        st.session_state.ref_path = None
-        persist_current_session()
+    profile = st.session_state.get(
+        "attachment_analysis_profiles", {}
+    ).get(attachment.get("file_id"))
+    if (
+        isinstance(profile, dict)
+        and profile.get("status") == "completed"
+        and profile.get("algorithm_version") == ANALYSIS_ALGORITHM_VERSION
+        and profile.get("sha256") == attachment.get("sha256")
+        and isinstance(profile.get("result"), dict)
+    ):
+        return profile["result"]
+    return None
+
+
+def _reference_file_info():
+    reference_key = st.session_state.file_refs.get("reference_path")
+    if not reference_key:
         return None
+    attachment = next(
+        (
+            item
+            for item in st.session_state.get("attachment_registry", [])
+            if item.get("object_key") == reference_key
+            and normalize_role(item.get("role")) == "reference"
+        ),
+        None,
+    )
+    metadata = next(
+        (
+            item
+            for item in st.session_state.get("file_metadata", [])
+            if item.get("object_key") == reference_key
+        ),
+        {},
+    )
+    if attachment is None:
+        return None
+    return {
+        "name": (
+            metadata.get("original_name")
+            or attachment.get("name")
+            or "Референс"
+        ),
+        "file_id": attachment.get("file_id"),
+        "sha256": metadata.get("sha256") or attachment.get("sha256", ""),
+        "role": "reference",
+    }
+
+
+@timed("reference_comparison")
+def get_reference_delta(current_audio, reference_data=None):
+    if st.session_state.analysis_mode == "stems":
+        return (
+            "Референс не сравнивается со стемами: это разные типы материала. "
+            "Сравни отдельно, прослушивая итоговый микс."
+        )
+    reference_info = _reference_file_info()
+    if reference_info is None:
+        return "Референс не прикреплён; сравнение не выполнялось."
+    profile = st.session_state.get(
+        "attachment_analysis_profiles", {}
+    ).get(reference_info["file_id"])
+    if not analysis_profile_matches(
+        profile,
+        reference_info["file_id"],
+        "reference",
+        reference_info.get("sha256"),
+        ANALYSIS_ALGORITHM_VERSION,
+    ):
+        status = (
+            profile.get("error")
+            if isinstance(profile, dict)
+            and profile.get("status") == "failed"
+            else "анализ ещё не завершён"
+        )
+        return (
+            f"Референс «{reference_info['name']}» не сравнивался: "
+            f"его DSP-профиль недоступен ({status})."
+        )
+    if not isinstance(current_audio, dict):
+        return (
+            "Референс проанализирован отдельно, но сравнение не выполнено: "
+            "DSP-профиль основного трека отсутствует."
+        )
+    current_source = _current_source_files().get("master")
+    current_profile = (
+        st.session_state.get("attachment_analysis_profiles", {}).get(
+            current_source.get("file_id")
+        )
+        if current_source
+        else None
+    )
+    if not analysis_profile_matches(
+        current_profile,
+        current_source.get("file_id") if current_source else None,
+        "track",
+        current_source.get("sha256") if current_source else None,
+        ANALYSIS_ALGORITHM_VERSION,
+    ):
+        return (
+            "Референс проанализирован отдельно, но сравнение не выполнено: "
+            "DSP-профиль основного трека не завершён."
+        )
+    reference_data = reference_data or get_reference_data()
+    if not isinstance(reference_data, dict):
+        return (
+            f"Референс «{reference_info['name']}» не сравнивался: "
+            "результат анализа недоступен."
+        )
+    comparison = compare_spectra(current_audio, reference_data)
+    reference_label = (
+        f"Отдельный референс «{reference_info['name']}» "
+        "(не текущий анализируемый материал). "
+    )
+    if st.session_state.segments:
+        return (
+            reference_label
+            + "Референс проанализирован целиком, а текущий трек — только по "
+            "выбранным фрагментам. "
+            + comparison
+        )
+    return reference_label + comparison
 
 
 @timed("dsp_analysis_or_cache")
 def analyze_current_source(source_files=None):
-    source_files = source_files or _current_source_files()
+    if source_files is None:
+        source_files = _current_source_files()
+    if not source_files:
+        return None, None
     snapshot = st.session_state.analysis_data
     if _analysis_matches_current_source(snapshot, source_files):
         record_timing_event("dsp_cache", "hit")
@@ -700,6 +1422,7 @@ def analyze_current_source(source_files=None):
                 "analysis_segments",
                 "source_files",
                 "stems",
+                "attachment_profiles",
             }
         }
         return audio_data, snapshot.get("stems")
@@ -710,10 +1433,7 @@ def analyze_current_source(source_files=None):
         beat_path = st.session_state.beat_path
         vocal_path = st.session_state.vocal_path
         if not beat_path or not vocal_path:
-            raise ValueError(
-                "Для анализа стемов нужны оба файла: бит и вокал. "
-                "Добавь их в настройках или в чате."
-            )
+            return None, None
         if not Path(beat_path).is_file() or not Path(vocal_path).is_file():
             raise ValueError("Не найден файл бита или вокала этой сессии.")
 
@@ -769,7 +1489,7 @@ def analyze_current_source(source_files=None):
 
     track_path = st.session_state.file_path
     if not track_path or not Path(track_path).is_file():
-        raise ValueError("Файл мастер-трека этой сессии не найден.")
+        return None, None
     return (
         analyze_audio_file(
             track_path,
@@ -778,45 +1498,6 @@ def analyze_current_source(source_files=None):
         ),
         None,
     )
-
-
-def get_reference_delta(current_audio):
-    if st.session_state.analysis_mode == "stems":
-        return (
-            "Референс не сравнивается со стемами: это разные типы материала. "
-            "Сравни отдельно, прослушивая итоговый микс."
-        )
-    reference_data = get_reference_data()
-    if reference_data is None:
-        return ""
-    comparison = compare_spectra(current_audio, reference_data)
-    reference_path = st.session_state.ref_path
-    reference_key = st.session_state.file_refs.get("reference_path")
-    reference_metadata = next(
-        (
-            item
-            for item in st.session_state.file_metadata
-            if item.get("object_key") == reference_key
-            and item.get("role") == "reference"
-        ),
-        {},
-    )
-    reference_name = (
-        reference_metadata.get("original_name")
-        or Path(reference_path).name
-    )
-    reference_label = (
-        f"Отдельный референс «{reference_name}» "
-        "(не текущий анализируемый материал). "
-    )
-    if st.session_state.segments:
-        return (
-            reference_label
-            + "Референс проанализирован целиком, а текущий трек — только по "
-            "выбранным фрагментам. "
-            + comparison
-        )
-    return reference_label + comparison
 
 
 def request_analysis(
@@ -831,10 +1512,19 @@ def request_analysis(
     session_id=None,
     request_attempt=1,
     attached_metrics_snapshot=None,
+    reference_data=None,
+    reference_file=None,
+    attachment_profiles=None,
 ):
-    source_files = source_files or _current_source_files()
+    if source_files is None:
+        source_files = _current_source_files()
     analysis_mode = st.session_state.analysis_mode
-    analysis_context = audio_data["analysis_context"]
+    analysis_context = (
+        audio_data.get("analysis_context", "")
+        if isinstance(audio_data, dict)
+        else "Основной трек не прикреплён; используй только завершённые "
+        "DSP-профили вложений."
+    )
     if new_version:
         analysis_context = (
             "Я только что загрузил НОВУЮ версию трека после правок. "
@@ -857,6 +1547,9 @@ def request_analysis(
             source_files,
             analysis_mode,
             ANALYSIS_ALGORITHM_VERSION,
+            reference_data=reference_data,
+            reference_file=reference_file,
+            attachment_profiles=attachment_profiles,
         )
         context_diagnostics = {}
         system_prompt, user_prompt = get_strict_prompt(
@@ -866,9 +1559,13 @@ def request_analysis(
             reference_delta=reference_delta,
             analysis_mode=analysis_mode,
             stem_data=stem_context,
-            genre_delta=get_genre_reference_delta(
-                audio_data,
-                st.session_state.genre,
+            genre_delta=(
+                get_genre_reference_delta(
+                    audio_data,
+                    st.session_state.genre,
+                )
+                if isinstance(audio_data, dict)
+                else ""
             ),
             vibe_description=st.session_state.vibe_description,
             structured_metrics=structured_metrics,
@@ -878,13 +1575,18 @@ def request_analysis(
                 for message in (chat_history or [])
             ),
             context_diagnostics=context_diagnostics,
+            intent_memory=st.session_state.intent_memory,
         )
     context_categories = ["current_file", "dsp_metrics"]
     if stem_data:
         context_categories.append("stems")
     if audio_data.get("segment_analyses"):
         context_categories.append("segments")
-    if reference_delta and st.session_state.analysis_mode == "master":
+    if any(
+        profile.get("role") == "reference"
+        for profile in structured_metrics.get("profiles", [])
+        if isinstance(profile, dict)
+    ):
         context_categories.append("reference")
     if (
         isinstance(attached_metrics_snapshot, dict)
@@ -989,6 +1691,61 @@ def process_pending_ai_request(payload):
             request_attempt,
         )
 
+    track_available = bool(
+        st.session_state.file_path
+        and Path(st.session_state.file_path).is_file()
+    )
+    active_profiles = _active_attachment_profiles()
+    has_attachment_profile = any(
+        isinstance(profile, dict)
+        and profile.get("status") in {"completed", "failed"}
+        for profile in active_profiles.values()
+    )
+    if not track_available and not has_attachment_profile:
+        st.session_state.intent_memory = update_intent_memory(
+            st.session_state.intent_memory,
+            payload["question"],
+        )
+        system_prompt, user_prompt = get_strict_prompt(
+            question=payload["question"],
+            genre_name=st.session_state.genre,
+            analysis_context=(
+                "Аудиофайл пока не прикреплён. Дай понятный следующий шаг "
+                "и объясни, какой минимальный аудиоматериал нужен."
+            ),
+            analysis_mode="master",
+            vibe_description=st.session_state.vibe_description,
+            structured_metrics={
+                "analysis_algorithm_version": ANALYSIS_ALGORITHM_VERSION,
+                "analysis_mode": "chat",
+                "metric_units": {},
+                "sources": {},
+            },
+            has_prior_assistant=any(
+                message.get("role") == "assistant"
+                for message in st.session_state.chat_history
+            ),
+            intent_memory=st.session_state.intent_memory,
+        )
+        answer = _request_ai_with_diagnostics(
+            system_prompt,
+            user_prompt,
+            history_before_pending_question(
+                st.session_state.chat_history,
+                payload["question"],
+            ),
+            ["chat_intent", "dialog_history"],
+            request_id,
+            session_id,
+            request_attempt,
+        )
+        st.session_state.intent_memory = update_intent_memory(
+            st.session_state.intent_memory,
+            payload["question"],
+            answer,
+        )
+        return answer
+
     logger.info(
         "AI request lifecycle request_id=%s session_id=%s attempt=%s "
         "state=processing stage=dsp_lookup_started",
@@ -1010,6 +1767,35 @@ def process_pending_ai_request(payload):
     st.caption("Использую результаты анализа текущего материала...")
     source_files = _current_source_files()
     audio_data, stem_data = analyze_current_source(source_files)
+    if (
+        payload.get("new_version")
+        and previous_track_path
+        and isinstance(previous_audio, dict)
+        and isinstance(audio_data, dict)
+    ):
+        previous_sha = cached_audio_sha256(previous_track_path)
+        current_master = source_files.get("master") if isinstance(source_files, dict) else None
+        current_sha = (
+            current_master.get("sha256")
+            if isinstance(current_master, dict)
+            else None
+        )
+        if previous_sha and current_sha and previous_sha != current_sha:
+            existing_data = (
+                deepcopy(st.session_state.get("analysis_data"))
+                if isinstance(st.session_state.get("analysis_data"), dict)
+                else {}
+            )
+            existing_data["previous_master_profile"] = _json_safe({
+                "explicit_version": True,
+                "previous_sha256": previous_sha,
+                "current_sha256": current_sha,
+                "frequencies": previous_audio.get("frequencies"),
+                "spectrum": previous_audio.get("spectrum"),
+            })
+            st.session_state.analysis_data = existing_data
+    reference_data = get_reference_data()
+    reference_file = _reference_file_info()
     logger.info(
         "AI request lifecycle request_id=%s session_id=%s attempt=%s "
         "state=processing stage=dsp_lookup_complete analysis_mode=%s "
@@ -1028,6 +1814,9 @@ def process_pending_ai_request(payload):
                 source_files,
                 st.session_state.analysis_mode,
                 ANALYSIS_ALGORITHM_VERSION,
+                reference_data=reference_data,
+                reference_file=reference_file,
+                attachment_profiles=active_profiles,
             ),
             payload["question"],
         )
@@ -1057,14 +1846,18 @@ def process_pending_ai_request(payload):
                 {"role": "system", "content": comparison_message},
             )
             persist_current_session()
-    reference_delta = get_reference_delta(audio_data)
+    reference_delta = get_reference_delta(audio_data, reference_data)
     st.markdown(f"💡 **Факт о звуке:** {random.choice(AUDIO_FACTS)}")
     st.caption("ИИ анализирует трек...")
     history_for_model = history_before_pending_question(
         st.session_state.chat_history,
         payload["question"],
     )
-    return request_analysis(
+    st.session_state.intent_memory = update_intent_memory(
+        st.session_state.intent_memory,
+        payload["question"],
+    )
+    answer = request_analysis(
         payload["question"],
         audio_data,
         history_for_model,
@@ -1076,7 +1869,16 @@ def process_pending_ai_request(payload):
         session_id,
         request_attempt,
         payload.get("attached_metrics_snapshot"),
+        reference_data,
+        reference_file,
+        active_profiles,
     )
+    st.session_state.intent_memory = update_intent_memory(
+        st.session_state.intent_memory,
+        payload["question"],
+        answer,
+    )
+    return answer
 
 
 @timed("chat_submit_queue")
@@ -1086,6 +1888,9 @@ def queue_ai_request(
     previous_track_path=None,
     new_version=False,
     dsp_context=None,
+    attachments_snapshot=None,
+    request_id=None,
+    existing_message_id=None,
 ):
     if kind == "chat":
         return enqueue_chat_request(
@@ -1096,6 +1901,9 @@ def queue_ai_request(
             st.session_state.user_id,
             st.context.ip_address,
             dsp_context,
+            attachments_snapshot,
+            request_id,
+            existing_message_id,
         )
     return enqueue_ai_request(
         st.session_state,
@@ -1108,6 +1916,127 @@ def queue_ai_request(
         previous_track_path,
         new_version,
     )
+
+
+def queue_chat_result(chat_result, dsp_context=None):
+    session_state = st.session_state
+    request_id = chat_result["request_id"]
+    question = chat_result["question"]
+    session_already_persisted = bool(session_state.get("session_id"))
+    draft = next(
+        (
+            message
+            for message in reversed(session_state.chat_history)
+            if isinstance(message.get("_svedos_ai_request"), dict)
+            and message["_svedos_ai_request"].get("id") == request_id
+        ),
+        None,
+    )
+    if draft is None:
+        raise RuntimeError("Отправленное сообщение не найдено в истории чата.")
+    draft_session_id = draft["_svedos_ai_request"].get("session_id")
+    if draft_session_id and draft_session_id != session_state.session_id:
+        raise RuntimeError(
+            "Сообщение относится к другой сессии; вложения не обработаны."
+        )
+
+    uploaded_files = chat_result.get("attachments", [])
+    logger.info(
+        "Chat attachment lifecycle request_id=%s session_id=%s "
+        "stage=attachment_registration_started file_count=%s",
+        request_id,
+        session_state.get("session_id"),
+        len(uploaded_files),
+    )
+    session_state.pending_chat_attachment_drafts = chat_result.get(
+        "attachments_snapshot",
+        [],
+    )
+    attachments_snapshot = apply_chat_attachments(
+        session_state,
+        uploaded_files,
+        question,
+    )
+    draft["_svedos_attachments"] = deepcopy(attachments_snapshot)
+    draft["_svedos_ai_request"]["session_id"] = session_state.session_id
+    logger.info(
+        "Chat attachment lifecycle request_id=%s session_id=%s "
+        "stage=attachment_registration_completed registered_count=%s "
+        "active_count=%s",
+        request_id,
+        session_state.get("session_id"),
+        len(attachments_snapshot),
+        len(session_state.get("active_attachment_ids", [])),
+    )
+
+    request_dsp_context = dsp_context
+    if uploaded_files:
+        session_ready_for_profile_persistence = (
+            analyze_after_initial_session_persist(
+                session_already_persisted,
+                persist_current_session,
+                lambda persist_result: _analyze_registered_attachments(
+                    persist_result=persist_result,
+                    request_id=request_id,
+                ),
+            )
+        )
+        logger.info(
+            "Chat attachment lifecycle request_id=%s session_id=%s "
+            "stage=initial_session_persisted saved=%s",
+            request_id,
+            session_state.session_id,
+            session_ready_for_profile_persistence,
+        )
+        active_profiles = _active_attachment_profiles()
+        if active_profiles:
+            request_dsp_context = build_active_attachment_context(
+                active_profiles,
+                session_state.analysis_mode,
+                ANALYSIS_ALGORITHM_VERSION,
+                base_context=dsp_context,
+                registered_attachment_ids={
+                    item.get("file_id")
+                    for item in session_state.get("attachment_registry", [])
+                    if item.get("file_id")
+                },
+            )
+
+    logger.info(
+        "Chat attachment lifecycle request_id=%s session_id=%s "
+        "stage=AI_request_queue_started",
+        request_id,
+        session_state.get("session_id"),
+    )
+    queued = queue_ai_request(
+        question,
+        "chat",
+        dsp_context=request_dsp_context,
+        attachments_snapshot=attachments_snapshot,
+        request_id=request_id,
+        existing_message_id=request_id,
+    )
+    logger.info(
+        "Chat attachment lifecycle request_id=%s session_id=%s "
+        "stage=AI_request_queue_completed queued=%s error_category=%s",
+        request_id,
+        session_state.get("session_id"),
+        queued,
+        (
+            session_state.get("pendingai_payload", {}).get("error_category")
+            if isinstance(session_state.get("pendingai_payload"), dict)
+            else None
+        ),
+    )
+    session_state.pending_chat_attachments = []
+    session_state.pending_chat_attachment_drafts = []
+    if not queued:
+        draft["_svedos_ai_request"]["status"] = "failed"
+        draft["_svedos_ai_request"]["error"] = (
+            session_state.get("pendingai_error") or "Запрос не поставлен в очередь."
+        )
+        persist_current_session()
+    return queued
 
 
 def _process_staged_onboarding_action():
@@ -1130,7 +2059,13 @@ def _process_staged_onboarding_action():
         st.session_state.genre = result["genre"]
         st.session_state.vibe_description = result.get("vibe_description", "")
         st.session_state.session_vibe_input = st.session_state.vibe_description
-        st.session_state.chat_history = []
+        st.session_state.chat_history = [
+            {
+                "role": "assistant",
+                "content": SVEDOS_WELCOME_MESSAGE,
+                "_svedos_welcome": True,
+            }
+        ]
         st.session_state.old_spectrum = None
         st.session_state.old_frequencies = None
         st.session_state.analysis_data = None
@@ -1308,8 +2243,17 @@ elif st.session_state.get("session_save_pending", False):
 
 
 restore_session_from_url()
+ensure_new_session_welcome(
+    st.session_state.chat_history,
+    is_new_session=(
+        not st.session_state.get("session_id")
+        and not st.session_state.get("readonly_mode", False)
+        and not st.session_state.get("onboarding_action")
+    ),
+)
 if st.session_state.get("readonly_mode", False):
     st.warning("Опубликованная сессия · Только просмотр")
+_analyze_registered_attachments()
 
 
 onboarding_action = st.session_state.get("onboarding_action")
@@ -1320,29 +2264,18 @@ if (
     _process_staged_onboarding_action()
     st.rerun()
 elif not st.session_state.analyzed:
-    onboarding_result = render_onboarding(st.session_state.segments)
-    if onboarding_result:
-        action_id, session_id, is_new_action = begin_onboarding_action(
-            st.session_state,
-            onboarding_result=onboarding_result,
-        )
-        logger.info(
-            "Onboarding lifecycle event=onboarding_clicked action_id=%s "
-            "session_id=%s resumed=%s",
-            action_id,
-            session_id,
-            not is_new_action,
-        )
-        if not is_new_action:
-            logger.info(
-                "Onboarding lifecycle event=duplicate_click_ignored "
-                "action_id=%s session_id=%s",
-                action_id,
-                session_id,
-            )
-        _process_staged_onboarding_action()
-        st.rerun()
     render_sidebar()
+    chat_result = render_chat(
+        st.session_state.chat_history,
+        st.session_state.genre,
+        process_pending_ai_request,
+        persist_current_session,
+        session_id=st.session_state.session_id,
+        show_analysis_context=False,
+    )
+    if chat_result and chat_result["action"] == "send":
+        queue_chat_result(chat_result)
+        st.rerun()
 else:
     pending_payload = st.session_state.get("pendingai_payload")
     if (
@@ -1407,14 +2340,24 @@ else:
             current_source_files,
             st.session_state.analysis_mode,
             ANALYSIS_ALGORITHM_VERSION,
+            reference_data=reference_audio,
+            reference_file=_reference_file_info(),
+            attachment_profiles=_active_attachment_profiles(),
         )
-        if current_audio is not None and current_source_files is not None
+        if (
+            current_source_files is not None
+            and (
+                current_audio is not None
+                or current_stem_data is not None
+                or _active_attachment_profiles()
+            )
+        )
         else None
     )
 
-    col_chat, col_graph = st.columns([1, 1])
-
-    with col_chat:
+    with st.container():
+        if analysis_error:
+            st.error(analysis_error)
         if st.session_state.get("readonly_mode", False):
             st.session_state.view_mode = "chat"
         if st.session_state.view_mode == "settings":
@@ -1583,16 +2526,8 @@ else:
                 dsp_context=current_dsp_context,
             )
 
-            if chat_result and chat_result["action"] == "settings":
-                st.session_state.view_mode = "settings"
-                st.rerun()
-
             if chat_result and chat_result["action"] == "send":
-                queue_ai_request(
-                    chat_result["question"],
-                    "chat",
-                    dsp_context=current_dsp_context,
-                )
+                queue_chat_result(chat_result, current_dsp_context)
                 st.rerun()
 
             if chat_result and chat_result["action"] == "consolidate":
@@ -1601,35 +2536,3 @@ else:
                     "consolidation",
                 )
                 st.rerun()
-
-    with col_graph:
-        if analysis_error:
-            st.error(analysis_error)
-        else:
-            reference_delta = (
-                get_reference_delta(current_audio)
-                if reference_audio is not None
-                else ""
-            )
-            previous_spectrum = None
-            if st.session_state.old_spectrum is not None:
-                previous_spectrum = {
-                    "spectrum": st.session_state.old_spectrum,
-                    "frequencies": st.session_state.old_frequencies,
-                }
-
-            render_graph(
-                current_audio,
-                reference_audio,
-                previous_spectrum,
-                reference_delta,
-                current_stem_data,
-                st.session_state.genre
-                if st.session_state.analysis_mode == "master"
-                else None,
-                st.session_state.file_path,
-                st.session_state.vocal_path
-                if st.session_state.analysis_mode == "stems"
-                else None,
-                readonly_mode=st.session_state.get("readonly_mode", False),
-            )

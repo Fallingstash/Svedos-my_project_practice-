@@ -776,16 +776,19 @@ def analyzestems(beat_path, vocal_path, segments=(), file_sha256=None):
 
 
 def compare_spectra(current_audio, reference_audio):
-    current_spectrum = current_audio.get(
-        "absolute_spectrum",
-        current_audio["spectrum"],
+    current_spectrum = np.asarray(
+        current_audio.get("absolute_spectrum", current_audio["spectrum"]),
+        dtype=float,
     )
-    reference_spectrum = reference_audio.get(
-        "absolute_spectrum",
-        reference_audio["spectrum"],
+    reference_spectrum = np.asarray(
+        reference_audio.get("absolute_spectrum", reference_audio["spectrum"]),
+        dtype=float,
     )
-    current_frequencies = current_audio["frequencies"]
-    reference_frequencies = reference_audio["frequencies"]
+    current_frequencies = np.asarray(current_audio["frequencies"], dtype=float)
+    reference_frequencies = np.asarray(
+        reference_audio["frequencies"],
+        dtype=float,
+    )
     delta_lines = []
 
     for lower, upper, label in FREQUENCY_BANDS:
@@ -810,14 +813,50 @@ def compare_spectra(current_audio, reference_audio):
             f"{abs(delta_db):.1f} дБ {direction} энергии."
         )
 
+    detail_lines = []
     if not delta_lines:
-        return (
-            "Заметной разницы по широким частотным областям не обнаружено. "
-            "Сравнение показывает относительный баланс тембра, а не "
-            "абсолютную громкость треков."
+        detail_lines.append(
+            "Заметной разницы по широким частотным областям не обнаружено."
         )
+    else:
+        detail_lines.append(
+            "Сравнение частотного баланса (относительный баланс тембра):"
+        )
+        detail_lines.extend(delta_lines)
 
-    return (
-        "Сравнение спектров показывает относительный баланс тембра "
-        "(не абсолютную громкость):\n" + "\n".join(delta_lines)
+    comparable_metrics = (
+        ("loudness", "интегральная громкость", "LUFS-I"),
+        ("rms_dbfs", "RMS", "dBFS"),
+        ("max_peak_db", "sample peak", "dBFS"),
+        ("true_peak_db", "True Peak", "dBTP"),
+        ("crest_factor", "Crest Factor", "dB"),
+        ("plr", "PLR", "dB"),
+        ("stereo_width_pct", "стерео-ширина", "%"),
+        ("stereo_width_db", "стерео-ширина", "dB"),
+        ("phase_correlation", "фазовая корреляция", ""),
+        ("spectralcentroid", "спектральный центроид", "Гц"),
     )
+    metric_lines = []
+    for key, label, unit in comparable_metrics:
+        current_value = current_audio.get(key)
+        reference_value = reference_audio.get(key)
+        if not isinstance(current_value, (int, float)) or not isinstance(
+            reference_value, (int, float)
+        ):
+            continue
+        if not np.isfinite(current_value) or not np.isfinite(reference_value):
+            continue
+        difference = float(reference_value) - float(current_value)
+        metric_lines.append(
+            f"{label}: референс отличается примерно на "
+            f"{difference:+.2f} {unit}".strip()
+        )
+    if metric_lines:
+        detail_lines.append("Дополнительные совместимые измерения:")
+        detail_lines.extend(metric_lines)
+    detail_lines.append(
+        "Ограничение: полная аналитическая нормализация громкости не "
+        "изменяет исходное аудио; произвольные несопоставимые сегменты "
+        "не считаются точным временным выравниванием."
+    )
+    return "\n".join(detail_lines)

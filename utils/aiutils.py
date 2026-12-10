@@ -431,11 +431,30 @@ def format_all_metrics_response(structured_metrics, question):
     sources = structured_metrics.get("sources", {})
     units = structured_metrics.get("metric_units", {})
     for role, source in sources.items():
+        source_role = source.get("role", role)
         role_name = {
             "master": "Мастер-трек" if not english else "Master",
             "beat": "Бит" if not english else "Beat",
             "vocal": "Вокал" if not english else "Vocal",
-        }.get(role, role)
+            "track": "Основной трек" if not english else "Track",
+            "reference": "Референс" if not english else "Reference",
+            "stem": "Отдельный stem" if not english else "Stem",
+        }.get(source_role, source_role)
+        status = source.get("analysis_status")
+        if status is None:
+            status = "completed" if source.get("metrics") else "pending"
+        if status != "completed":
+            lines.extend(
+                [
+                    "",
+                    f"**{role_name}:** {source.get('file_name', 'файл без имени')} "
+                    f"(ID `{source.get('file_id', 'unknown')}`)",
+                    f"Состояние DSP-анализа: {status}.",
+                ]
+            )
+            if source.get("error"):
+                lines.append(f"Причина: {source['error']}")
+            continue
         lines.extend(
             [
                 "",
@@ -569,6 +588,8 @@ def get_client():
 def get_chat_messages(system_prompt, user_prompt, chat_history=None):
     messages = [{"role": "system", "content": system_prompt}]
     for message in chat_history or []:
+        if message.get("_svedos_welcome"):
+            continue
         request_marker = message.get("_svedos_ai_request")
         if (
             message.get("role") in {"user", "assistant"}
@@ -1248,6 +1269,7 @@ def get_strict_prompt(
     has_prior_assistant=False,
     context_diagnostics=None,
     attached_metrics_snapshot=None,
+    intent_memory=None,
 ):
     stem_instruction = ""
     if analysis_mode == "stems":
@@ -1300,6 +1322,14 @@ def get_strict_prompt(
         )
     )
     language_instruction = _response_language_instruction(question)
+    intent_text = ""
+    if isinstance(intent_memory, dict) and intent_memory:
+        intent_text = json.dumps(
+            intent_memory,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
     if _requests_all_metrics(question):
         metrics_output_instruction = (
             "Пользователь просит вывести все показатели: перечисли исходные "
@@ -1316,6 +1346,31 @@ def get_strict_prompt(
 Общайся тепло и естественно, как собеседник, которому интересен замысел трека; без наигранного сленга,
 чрезмерной фамильярности и сухого тона справочника. Поддерживай идею пользователя, только если она
 действительно согласуется с данными и его целью. Пользователь прислал {source_description}.
+    Intent-to-action: сначала определяй, реализует ли пользователь свой замысел, сравнивает с референсом,
+    исправляет проблему, исследует характер, начинает сведение или проверяет эксперимент. Не навязывай
+    фиксированную цепочку. Сохраняй художественные ограничения и не считай отличия от референса дефектами.
+    Если пользователь описал эксперимент обратной связью («применил», «не помогло», «отменил»), учитывай
+    это в следующем шаге и не представляй невыполненный совет как выполненный.
+    Для FL Studio по возможности дай конкретный канал или шину, штатный плагин, функцию/параметр,
+    осторожную стартовую точку только с основанием, ожидаемый слуховой эффект, проверку A/B и признак отмены.
+    Не выдумывай названия плагинов или параметров. Если точных данных недостаточно, предложи безопасный
+    диагностический эксперимент или уточни один параметр задачи.
+    Когда предлагаешь изменение, назови его направление прямо: увеличить, уменьшить, оставить без изменения,
+    отключить, заменить либо проверить без обработки. Не пиши просто «скорректировать» или «поработать».
+    Если измерения и цель пользователя не дают основания выбрать направление, так и скажи и предложи
+    диагностическое сравнение без обработки вместо случайного изменения.
+    Предлагай один следующий эксперимент или короткую связанную последовательность, а не список несвязанных
+    правок. Объясни основание, конкретный объект и ожидаемое изменение на слух; назови возможный побочный
+    эффект и предложи A/B с исходником при одинаковой громкости и возврат к исходному состоянию, если шаг
+    не помог.
+    Если пользователь прямо работает в FL Studio, для исполнимой рекомендации укажи Mixer, конкретный
+    insert/канал (только если он известен), штатный плагин, слот, точный существующий регулятор и действие.
+    Например, Fruity Parametric EQ 2 и Fruity Limiter — штатные плагины; не выдумывай вкладки, кнопки,
+    имена контролов или точные значения. Если точное место/параметр не подтверждён, признай это и уточни
+    версию/маршрут либо предложи проверку без обработки. Числа задавай только при доказуемом основании;
+    иначе опиши направление без псевдоточного значения.
+    Считай эксперимент выполненным только после явного сообщения пользователя о результате; обратная связь
+    «не помогло», «стало хуже» или «отменил» исключает повтор той же рекомендации как нового шага.
 Отвечай по делу: короткими связными абзацами
 или небольшими списками, когда это помогает понять конкретный следующий шаг. Не используй шаблонные
 вступления и не хвали материал автоматически.
@@ -1455,6 +1510,9 @@ def get_strict_prompt(
 Замысел пользователя: {vibe_description.strip() or "Не описан."}
 Считай его творческой целью, а не измеренным фактом; не предлагай правки,
 противоречащие ему, без объяснения и уточнения.
+
+Память цели, прежних рекомендаций и обратной связи по экспериментам:
+{intent_text or "Нет сохранённой обратной связи."}
 
 Вопрос пользователя: {question}
 Язык ответа: {_response_language_instruction(question)}

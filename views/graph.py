@@ -1,3 +1,5 @@
+import math
+
 import matplotlib.pyplot as plt
 import streamlit as st
 
@@ -34,6 +36,46 @@ METRIC_HELP = {
     "Спектральный центроид": (
         "Центр тяжести спектра. Низкий — темный звук (много низов). "
         "Высокий — яркий (много верхов)."
+    ),
+    "Средний уровень RMS": (
+        "Средний уровень энергии сигнала в dBFS. Используй его для "
+        "сопоставления плотности только при одинаковом фрагменте и уровне "
+        "прослушивания; он не определяет качество микса."
+    ),
+    "Sample Peak": (
+        "Максимальный уровень отдельных цифровых отсчётов. Он показывает "
+        "пиковый запас до 0 dBFS, но не учитывает межсэмпловые пики и сам "
+        "по себе не доказывает слышимый клиппинг."
+    ),
+    "PLR": (
+        "Разница между True Peak и интегральной громкостью. Это ориентир "
+        "динамического запаса; интерпретируй его вместе с аранжировкой, "
+        "жанром и прослушиванием."
+    ),
+    "Стерео-ширина": (
+        "Отношение энергии Side к Mid. Показатель описывает ширину сигнала, "
+        "но не является целью для увеличения или уменьшения; проверь "
+        "совместимость в моно и художественный замысел."
+    ),
+    "Стерео-ширина, дБ": (
+        "Уровень Side относительно Mid в децибелах. Он описывает стерео "
+        "баланс, но не подтверждает проблему без прослушивания и проверки "
+        "совместимости в моно."
+    ),
+    "Разброс краткосрочной громкости": (
+        "Дисперсия измеренных 3-секундных окон LUFS. Она показывает "
+        "изменчивость громкости по времени, но не различает намеренную "
+        "динамику и нежелательную нестабильность."
+    ),
+    "Частотные полосы": (
+        "Средний уровень спектра в указанном частотном диапазоне. Это "
+        "сравнительное описание распределения энергии, а не целевая "
+        "эквализационная кривая."
+    ),
+    "Выраженные спектральные пики": (
+        "Локальные максимумы нормализованного спектра. Они помогают найти "
+        "частоты для прослушивания, но не означают автоматически резонанс "
+        "или необходимость коррекции."
     ),
 }
 
@@ -304,6 +346,103 @@ def render_graph(
                             ),
                             readonly_mode=readonly_mode,
                         )
+
+
+def render_attachment_graph(
+    audio_data,
+    filename,
+    role_label,
+    previous_result=None,
+):
+    frequencies = audio_data["frequencies"]
+    spectrum = audio_data["spectrum"]
+    figure, axis = plt.subplots(figsize=(8, 3.5))
+    axis.plot(frequencies, spectrum, color="purple", label=role_label)
+    if isinstance(previous_result, dict):
+        previous_frequencies = previous_result.get("frequencies")
+        previous_spectrum = previous_result.get("spectrum")
+        if (
+            isinstance(previous_frequencies, (list, tuple))
+            and isinstance(previous_spectrum, (list, tuple))
+            and len(previous_frequencies) == len(previous_spectrum)
+        ):
+            axis.plot(
+                previous_frequencies,
+                previous_spectrum,
+                color="#9ca3af",
+                linewidth=1.5,
+                linestyle="--",
+                label="Предыдущая версия",
+            )
+    for peak in audio_data.get("top_peaks", []):
+        if (
+            isinstance(peak, (list, tuple))
+            and len(peak) >= 2
+            and all(
+                isinstance(value, (int, float))
+                and math.isfinite(float(value))
+                for value in peak[:2]
+            )
+        ):
+            axis.plot(peak[0], peak[1], "ro")
+    axis.set_title(filename)
+    axis.set_xlabel("Частота, Гц")
+    axis.set_ylabel("Уровень, дБ относительно максимума")
+    axis.set_xscale("log")
+    axis.set_xlim(20, 16000)
+    axis.grid(True, which="both", ls="--", alpha=0.5)
+    axis.legend()
+    st.pyplot(figure, use_container_width=True)
+    plt.close(figure)
+
+
+def render_comparison_graph(
+    master_result,
+    master_name,
+    reference_result,
+    reference_name,
+    previous_result=None,
+):
+    figure, axis = plt.subplots(figsize=(8, 3.5))
+    axis.plot(
+        master_result["frequencies"],
+        master_result["spectrum"],
+        color="#7c3aed",
+        linewidth=2,
+        label=master_name,
+    )
+    axis.plot(
+        reference_result["frequencies"],
+        reference_result["spectrum"],
+        color="#10b981",
+        linewidth=2,
+        linestyle="--",
+        label=reference_name,
+    )
+    if isinstance(previous_result, dict):
+        previous_frequencies = previous_result.get("frequencies")
+        previous_spectrum = previous_result.get("spectrum")
+        if (
+            isinstance(previous_frequencies, (list, tuple))
+            and isinstance(previous_spectrum, (list, tuple))
+            and len(previous_frequencies) == len(previous_spectrum)
+        ):
+            axis.plot(
+                previous_frequencies,
+                previous_spectrum,
+                color="#9ca3af",
+                linewidth=1.5,
+                linestyle=":",
+                label="Предыдущая версия мастера",
+            )
+    axis.set_xlabel("Частота, Гц")
+    axis.set_ylabel("Уровень, дБ относительно максимума")
+    axis.set_xscale("log")
+    axis.set_xlim(20, 16000)
+    axis.grid(True, which="both", ls="--", alpha=0.5)
+    axis.legend()
+    st.pyplot(figure, use_container_width=True)
+    plt.close(figure)
 
 
 def _format_variance(audio_data):

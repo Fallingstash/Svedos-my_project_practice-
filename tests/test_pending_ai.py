@@ -1,6 +1,8 @@
 import unittest
 
+from utils.audioutils import ANALYSIS_ALGORITHM_VERSION
 from utils.aiutils import AIRequestError
+from utils.attachment_registry import remove_active_attachment, set_attachment_role
 from utils.pending_ai import (
     REQUEST_MARKER,
     abandon_pending_ai_request,
@@ -105,6 +107,306 @@ class PendingAIRequestTests(unittest.TestCase):
         self.assertEqual(len(saves), 1)
         self.assertEqual(state["pendingai_payload"]["request_id"], first_id)
         self.assertIn("не завершён", state["pendingai_error"])
+
+    def test_existing_visible_draft_is_queued_without_duplicate_and_keeps_files(self):
+        state = new_state()
+        request_id = "stable-request-1"
+        files = [
+            {
+                "file_id": "file-1",
+                "name": "mix.wav",
+                "role": "track",
+                "object_key": "owner/session/mix.wav",
+            }
+        ]
+        state["chat_history"].append(
+            {
+                "role": "user",
+                "content": "Проверь этот микс",
+                REQUEST_MARKER: {
+                    "id": request_id,
+                    "session_id": state["session_id"],
+                    "kind": "chat",
+                    "question": "Проверь этот микс",
+                    "status": "preparing",
+                },
+                "_svedos_attachments": files,
+            }
+        )
+
+        self.assertTrue(
+            queue_ai_request(
+                state,
+                "Проверь этот микс",
+                "chat",
+                lambda: True,
+                lambda *_: True,
+                "owner",
+                attachments_snapshot=files,
+                request_id=request_id,
+                existing_message_id=request_id,
+            )
+        )
+
+        self.assertEqual(len(state["chat_history"]), 1)
+        message = state["chat_history"][0]
+        self.assertEqual(message[REQUEST_MARKER]["id"], request_id)
+        self.assertEqual(message[REQUEST_MARKER]["status"], "queued")
+        self.assertEqual(
+            message[REQUEST_MARKER]["attachments_snapshot"],
+            files,
+        )
+        self.assertEqual(
+            state["pendingai_payload"]["attachments_snapshot"],
+            files,
+        )
+        self.assertTrue(
+            begin_pending_ai_request(
+                state,
+                state["chat_history"],
+                lambda: True,
+            )
+        )
+        fail_pending_ai_request(
+            state,
+            state["chat_history"],
+            state["pendingai_payload"],
+            AIRequestError("временная ошибка"),
+        )
+        self.assertTrue(
+            retry_pending_ai_request(state, state["chat_history"])
+        )
+        self.assertEqual(
+            state["pendingai_payload"]["attachments_snapshot"],
+            files,
+        )
+
+    def test_completed_chat_reply_keeps_analysis_attachment_ids(self):
+        state = new_state()
+        attachments = [
+            {
+                "file_id": "master-1",
+                "name": "mix.wav",
+                "role": "track",
+                "sha256": "a" * 64,
+                "object_key": "owner/session/mix.wav",
+                "upload_status": "сохранён",
+            },
+            {
+                "file_id": "reference-1",
+                "name": "ref.wav",
+                "role": "reference",
+                "sha256": "b" * 64,
+                "object_key": "owner/session/ref.wav",
+                "upload_status": "сохранён",
+            },
+        ]
+        state["active_attachment_ids"] = ["master-1", "reference-1"]
+        state["attachment_registry"] = attachments
+        state["attachment_analysis_profiles"] = {
+            attachment["file_id"]: {
+                "file_id": attachment["file_id"],
+                "role": attachment["role"],
+                "sha256": attachment["sha256"],
+                "algorithm_version": ANALYSIS_ALGORITHM_VERSION,
+                "status": "completed",
+                "result": {"loudness": -8.0},
+            }
+            for attachment in attachments
+        }
+        self.assertTrue(
+            queue_ai_request(
+                state,
+                "Сравни файлы",
+                "chat",
+                lambda: True,
+                lambda *_: True,
+                "owner",
+                attachments_snapshot=attachments,
+            )
+        )
+        payload = state["pendingai_payload"]
+        self.assertTrue(
+            begin_pending_ai_request(state, state["chat_history"], lambda: True)
+        )
+
+        complete_pending_ai_request(
+            state,
+            state["chat_history"],
+            payload,
+            "Сравнение готово.",
+        )
+
+        assistant = state["chat_history"][-1]
+        self.assertEqual(
+            assistant["_svedos_analysis_file_ids"],
+            ["master-1", "reference-1"],
+        )
+        self.assertEqual(
+            [
+                (item["file_id"], item["role"])
+                for item in assistant["_svedos_analysis_snapshot"]
+            ],
+            [("master-1", "track"), ("reference-1", "reference")],
+        )
+
+    def test_analysis_snapshots_accumulate_context_without_changing_history(self):
+        state = new_state()
+        master = {
+            "file_id": "master-1",
+            "name": "mix.wav",
+            "role": "track",
+            "sha256": "a" * 64,
+            "object_key": "owner/session/mix.wav",
+            "upload_status": "сохранён",
+        }
+        reference = {
+            "file_id": "reference-1",
+            "name": "ref.wav",
+            "role": "reference",
+            "sha256": "b" * 64,
+            "object_key": "owner/session/ref.wav",
+            "upload_status": "сохранён",
+        }
+        state["attachment_registry"] = [master, reference]
+        state["active_attachment_ids"] = ["master-1"]
+        state["attachment_analysis_profiles"] = {
+            item["file_id"]: {
+                "file_id": item["file_id"],
+                "role": item["role"],
+                "sha256": item["sha256"],
+                "algorithm_version": ANALYSIS_ALGORITHM_VERSION,
+                "status": "completed",
+                "result": {"loudness": -8.0},
+            }
+            for item in (master, reference)
+        }
+
+        self._complete_chat_request(state, "Первый ответ", [master])
+        first_snapshot = state["chat_history"][-1][
+            "_svedos_analysis_snapshot"
+        ]
+        self.assertEqual(
+            [item["file_id"] for item in first_snapshot],
+            ["master-1"],
+        )
+
+        state["active_attachment_ids"].append("reference-1")
+        self._complete_chat_request(state, "Второй ответ", [reference])
+        second_snapshot = state["chat_history"][-1][
+            "_svedos_analysis_snapshot"
+        ]
+        self.assertEqual(
+            [item["file_id"] for item in second_snapshot],
+            ["master-1", "reference-1"],
+        )
+        self.assertEqual(first_snapshot[0]["role"], "track")
+        self.assertEqual(
+            first_snapshot[0]["analysis_profile"]["result"]["loudness"],
+            -8.0,
+        )
+
+        set_attachment_role(state, "reference-1", "stem")
+        state["attachment_analysis_profiles"]["reference-1"].update(
+            role="stem",
+            result={"loudness": -10.0},
+        )
+        self._complete_chat_request(state, "Ответ с новой ролью", [])
+        role_snapshot = state["chat_history"][-1][
+            "_svedos_analysis_snapshot"
+        ]
+        self.assertEqual(role_snapshot[1]["role"], "stem")
+        self.assertEqual(
+            role_snapshot[1]["analysis_profile"]["role"],
+            "stem",
+        )
+
+        remove_active_attachment(state, "reference-1")
+        self._complete_chat_request(state, "Третий ответ", [])
+        final_snapshot = state["chat_history"][-1][
+            "_svedos_analysis_snapshot"
+        ]
+        self.assertEqual(
+            [item["file_id"] for item in final_snapshot],
+            ["master-1"],
+        )
+        self.assertEqual(
+            second_snapshot[1]["role"],
+            "reference",
+        )
+        self.assertEqual(
+            second_snapshot[1]["analysis_profile"]["result"]["loudness"],
+            -8.0,
+        )
+        self.assertEqual(
+            state["chat_history"][2]["_svedos_attachments"][0]["file_id"],
+            "reference-1",
+        )
+        self.assertIn(
+            "reference-1",
+            [item["file_id"] for item in state["attachment_registry"]],
+        )
+
+    def test_analysis_snapshot_does_not_use_a_profile_for_an_old_role(self):
+        state = new_state()
+        attachment = {
+            "file_id": "file-1",
+            "name": "mix.wav",
+            "role": "track",
+            "sha256": "a" * 64,
+            "object_key": "owner/session/mix.wav",
+            "upload_status": "сохранён",
+        }
+        state["active_attachment_ids"] = ["file-1"]
+        state["attachment_registry"] = [attachment]
+        state["attachment_analysis_profiles"] = {
+            "file-1": {
+                "file_id": "file-1",
+                "role": "reference",
+                "sha256": "a" * 64,
+                "algorithm_version": ANALYSIS_ALGORITHM_VERSION,
+                "status": "completed",
+                "result": {"loudness": -8.0},
+            }
+        }
+
+        self._complete_chat_request(state, "Ответ", [attachment])
+
+        snapshot = state["chat_history"][-1]["_svedos_analysis_snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        self.assertIsNone(snapshot[0]["analysis_profile"])
+        self.assertEqual(snapshot[0]["role"], "track")
+        self.assertIn("Ожидает анализа", snapshot[0]["analysis_status"])
+
+    def _complete_chat_request(self, state, answer, attachments):
+        request_id = str(len(state["chat_history"]) + 1)
+        self.assertTrue(
+            queue_ai_request(
+                state,
+                "Вопрос",
+                "chat",
+                lambda: True,
+                lambda *_: True,
+                "owner",
+                attachments_snapshot=attachments,
+                request_id=request_id,
+                existing_message_id=request_id,
+            )
+        )
+        payload = state["pendingai_payload"]
+        self.assertTrue(
+            begin_pending_ai_request(
+                state,
+                state["chat_history"],
+                lambda: True,
+            )
+        )
+        complete_pending_ai_request(
+            state,
+            state["chat_history"],
+            payload,
+            answer,
+        )
 
     def test_queued_first_request_survives_multiple_reruns_and_runs_once(self):
         state = new_state()

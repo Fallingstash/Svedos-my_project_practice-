@@ -1,10 +1,15 @@
 from contextlib import nullcontext
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from utils.pending_ai import REQUEST_MARKER, queue_ai_request
 from views import chat as chat_view
-from views.chat import _analysis_context_entries
+from views.chat import (
+    _analysis_context_entries,
+    _chat_history_container_key,
+    ensure_new_session_welcome,
+)
 
 
 class AnalysisContextTests(unittest.TestCase):
@@ -78,6 +83,99 @@ class AnalysisContextTests(unittest.TestCase):
         )
         self.assertEqual(entries[0]["metrics"][0]["value"], "-9.00")
         self.assertEqual(entries[1]["metrics"][0]["value"], "-14.00")
+
+    def test_new_empty_session_gets_one_welcome_without_rerun_duplicates(self):
+        history = []
+
+        self.assertTrue(
+            ensure_new_session_welcome(history, True, "Привет! Я Svedos.")
+        )
+        self.assertFalse(
+            ensure_new_session_welcome(history, True, "Привет! Я Svedos.")
+        )
+
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["role"], "assistant")
+        self.assertTrue(history[0]["_svedos_welcome"])
+        self.assertFalse(ensure_new_session_welcome([], False, "welcome"))
+
+    def test_assistant_analytics_resolve_only_matching_request_attachments(self):
+        history = [
+            {
+                "role": "user",
+                "content": "Проанализируй",
+                REQUEST_MARKER: {
+                    "id": "request-1",
+                    "attachments_snapshot": [
+                        {"file_id": "file-1"},
+                        {"file_id": "file-1"},
+                    ],
+                },
+                "_svedos_attachments": [{"file_id": "file-1"}],
+            },
+            {
+                "role": "assistant",
+                "content": "Результат",
+                "_svedos_request_id": "request-1",
+            },
+            {
+                "role": "assistant",
+                "content": "Другой ответ",
+                "_svedos_request_id": "request-2",
+            },
+        ]
+
+        self.assertEqual(
+            chat_view._assistant_analysis_file_ids(history[1], history),
+            ["file-1"],
+        )
+        self.assertEqual(
+            chat_view._assistant_analysis_file_ids(history[2], history),
+            [],
+        )
+        self.assertEqual(
+            chat_view._assistant_analysis_file_ids(
+                {
+                    "role": "assistant",
+                    "_svedos_request_id": "request-1",
+                    "_svedos_analysis_snapshot": [],
+                },
+                history,
+            ),
+            [],
+        )
+
+    def test_welcome_does_not_count_as_chat_content_for_consolidation(self):
+        welcome = {
+            "role": "assistant",
+            "content": "Привет! Я Svedos.",
+            "_svedos_welcome": True,
+        }
+
+        self.assertFalse(chat_view._has_non_welcome_messages([welcome]))
+        self.assertTrue(
+            chat_view._has_non_welcome_messages(
+                [welcome, {"role": "user", "content": "Нужна помощь"}]
+            )
+        )
+
+    def test_chat_container_key_changes_only_for_new_message_or_session(self):
+        history = [{"role": "user", "content": "Вопрос"}]
+        initial_key = _chat_history_container_key("session-1", history)
+
+        self.assertEqual(
+            _chat_history_container_key("session-1", history),
+            initial_key,
+        )
+        history.append({"role": "assistant", "content": "Ответ"})
+        self.assertNotEqual(
+            _chat_history_container_key("session-1", history),
+            initial_key,
+        )
+        self.assertNotEqual(
+            _chat_history_container_key("session-2", history),
+            _chat_history_container_key("session-1", history),
+        )
 
 
 class PendingRequestViewTests(unittest.TestCase):
@@ -231,6 +329,221 @@ class PendingRequestViewTests(unittest.TestCase):
             state["chat_history"][0][REQUEST_MARKER]["status"],
             "completed",
         )
+
+    def test_submit_renders_stable_user_draft_before_returning_to_upload_flow(self):
+        state = self.SessionState(
+            session_id="session-1",
+            chat_history=[],
+            attachedmetrics=[],
+            pendingai_request=False,
+            pendingai_payload=None,
+            pendingai_error=None,
+            readonly_mode=False,
+            chat_upload_generation=0,
+        )
+        events = []
+        chat_input_value = SimpleNamespace(
+            text="Проверь этот микс",
+            files=[SimpleNamespace(name="mix.wav")],
+        )
+        columns = [
+            SimpleNamespace(
+                button=lambda *args, **kwargs: (
+                    events.append("consolidate") or False
+                )
+            ),
+            SimpleNamespace(
+                caption=lambda *args, **kwargs: events.append("limit")
+            ),
+        ]
+
+        with patch.object(chat_view.st, "session_state", state), patch.object(
+            chat_view.st, "subheader"
+        ), patch.object(
+            chat_view.st, "caption"
+        ), patch.object(
+            chat_view.st, "button", return_value=False
+        ), patch.object(
+            chat_view.st, "container", return_value=nullcontext()
+        ), patch.object(
+            chat_view.st, "chat_message",
+            side_effect=lambda role: (
+                events.append(f"message:{role}") or nullcontext()
+            ),
+        ), patch.object(
+            chat_view.st, "write"
+        ), patch.object(
+            chat_view.st, "chat_input",
+            side_effect=lambda *args, **kwargs: (
+                events.append("composer") or chat_input_value
+            ),
+        ), patch.object(
+            chat_view.st, "columns", return_value=columns
+        ):
+            result = chat_view.render_chat(
+                state["chat_history"],
+                "Рэп",
+                session_id="session-1",
+                show_analysis_context=False,
+            )
+
+        self.assertEqual(result["action"], "send")
+        self.assertEqual(len(state["chat_history"]), 1)
+        draft = state["chat_history"][0]
+        self.assertEqual(draft["content"], "Проверь этот микс")
+        self.assertEqual(draft[REQUEST_MARKER]["status"], "preparing")
+        self.assertEqual(
+            draft["_svedos_attachments"][0]["name"],
+            "mix.wav",
+        )
+        self.assertLess(events.index("composer"), events.index("message:user"))
+        self.assertLess(events.index("composer"), events.index("consolidate"))
+        self.assertLess(events.index("consolidate"), events.index("limit"))
+
+    def test_turn_analytics_follow_assistant_response_and_debug_is_hidden(self):
+        state = self.SessionState(
+            session_id="session-1",
+            chat_history=[
+                {"role": "user", "content": "Проверь микс"},
+                {
+                    "role": "assistant",
+                    "content": "Вот результаты.",
+                    "_svedos_request_id": "request-1",
+                    "_svedos_analysis_file_ids": ["file-1"],
+                },
+            ],
+            attachedmetrics=[],
+            pendingai_request=False,
+            pendingai_payload=None,
+            pendingai_error=None,
+            readonly_mode=False,
+            active_attachment_ids=[],
+            attachment_registry=[],
+        )
+        events = []
+        columns = [
+            SimpleNamespace(button=lambda *args, **kwargs: False),
+            SimpleNamespace(caption=lambda *args, **kwargs: None),
+        ]
+
+        with patch.object(chat_view.st, "session_state", state), patch.object(
+            chat_view.st, "subheader"
+        ), patch.object(
+            chat_view.st, "caption"
+        ), patch.object(
+            chat_view.st, "container", return_value=nullcontext()
+        ), patch.object(
+            chat_view.st,
+            "chat_message",
+            side_effect=lambda role: (
+                events.append(f"message:{role}") or nullcontext()
+            ),
+        ), patch.object(
+            chat_view.st, "write"
+        ), patch.object(
+            chat_view.st, "empty", return_value=SimpleNamespace()
+        ), patch.object(
+            chat_view.st, "chat_input", return_value=None
+        ), patch.object(
+            chat_view.st, "columns", return_value=columns
+        ), patch.object(
+            chat_view,
+            "render_turn_audio_analytics",
+            side_effect=lambda *_args, **_kwargs: events.append(
+                "turn_analytics"
+            ),
+        ), patch.object(
+            chat_view,
+            "_render_analysis_context",
+        ) as debug_context:
+            chat_view.render_chat(
+                state["chat_history"],
+                "Рэп",
+                session_id="session-1",
+            )
+
+        self.assertLess(
+            events.index("message:assistant"),
+            events.index("turn_analytics"),
+        )
+        debug_context.assert_not_called()
+
+    def test_only_latest_snapshot_has_file_management_controls(self):
+        master = {
+            "file_id": "master-id",
+            "role": "track",
+            "analysis_profile": {},
+        }
+        reference = {
+            "file_id": "reference-id",
+            "role": "reference",
+            "analysis_profile": {},
+        }
+        history = [
+            {"role": "user", "content": "Проверь мастер"},
+            {
+                "role": "assistant",
+                "content": "Анализ мастера",
+                "_svedos_request_id": "master-request",
+                "_svedos_analysis_snapshot": [master],
+            },
+            {"role": "user", "content": "Добавил референс"},
+            {
+                "role": "assistant",
+                "content": "Сравнение",
+                "_svedos_request_id": "reference-request",
+                "_svedos_analysis_snapshot": [master, reference],
+            },
+        ]
+        state = self.SessionState(
+            session_id="session-1",
+            chat_history=history,
+            attachedmetrics=[],
+            pendingai_request=False,
+            pendingai_payload=None,
+            pendingai_error=None,
+            readonly_mode=False,
+            active_attachment_ids=["master-id", "reference-id"],
+            attachment_registry=[],
+        )
+        management_states = []
+        columns = [
+            SimpleNamespace(button=lambda *args, **kwargs: False),
+            SimpleNamespace(caption=lambda *args, **kwargs: None),
+        ]
+
+        with patch.object(chat_view.st, "session_state", state), patch.object(
+            chat_view.st, "subheader"
+        ), patch.object(
+            chat_view.st, "caption"
+        ), patch.object(
+            chat_view.st, "container", return_value=nullcontext()
+        ), patch.object(
+            chat_view.st,
+            "chat_message",
+            side_effect=lambda _role: nullcontext(),
+        ), patch.object(
+            chat_view.st, "write"
+        ), patch.object(
+            chat_view.st, "empty", return_value=SimpleNamespace()
+        ), patch.object(
+            chat_view.st, "chat_input", return_value=None
+        ), patch.object(
+            chat_view.st, "columns", return_value=columns
+        ), patch.object(
+            chat_view,
+            "render_turn_audio_analytics",
+            side_effect=lambda *_args, **kwargs: management_states.append(
+                kwargs["allow_file_management"]
+            ),
+        ):
+            chat_view.render_chat(
+                history,
+                "Рэп",
+                session_id="session-1",
+            )
+
+        self.assertEqual(management_states, [False, True])
 
 
 if __name__ == "__main__":

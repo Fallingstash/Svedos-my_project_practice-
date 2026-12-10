@@ -125,6 +125,32 @@ class SessionStoreTests(unittest.TestCase):
             "analyzed",
         )
 
+    def test_analysis_update_requires_initial_session_row_to_be_saved_first(self):
+        analysis_data = {"attachment_profiles": {"file-1": {"status": "completed"}}}
+
+        with self.assertRaisesRegex(ValueError, "Сессия не найдена"):
+            session_store.save_analysis(
+                "first-upload-session",
+                "owner-1",
+                analysis_data,
+            )
+
+        session_store.save_session(
+            self.make_session("first-upload-session"),
+            "owner-1",
+        )
+        session_store.save_analysis(
+            "first-upload-session",
+            "owner-1",
+            analysis_data,
+        )
+
+        loaded = session_store.load_session(
+            "first-upload-session",
+            "owner-1",
+        )
+        self.assertEqual(loaded["analysis_data"], analysis_data)
+
     def test_session_list_supports_owner_scoped_pages(self):
         for session_id in ("session-1", "session-2", "session-3"):
             session_store.save_session(self.make_session(session_id), "owner-1")

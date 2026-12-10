@@ -2,7 +2,7 @@ from datetime import datetime
 
 import streamlit as st
 
-from utils.config import get_server_secret
+from utils.config import SVEDOS_WELCOME_MESSAGE, get_server_secret
 from utils.session_store import (
     create_share_token,
     delete_session,
@@ -31,6 +31,8 @@ def _activate_session(session_id):
     st.session_state.pendingai_request = False
     st.session_state.pendingai_payload = None
     st.session_state.pendingai_error = None
+    st.session_state.pending_chat_attachments = []
+    st.session_state.pending_chat_attachment_drafts = []
     st.session_state.chat_upload_generation += 1
     st.query_params["sessionid"] = session_id
     st.rerun()
@@ -48,7 +50,13 @@ def _start_new_session():
             st.warning(f"Временные файлы аудио не удалось очистить: {error}")
     defaults = {
         "analyzed": False,
-        "chat_history": [],
+        "chat_history": [
+            {
+                "role": "assistant",
+                "content": SVEDOS_WELCOME_MESSAGE,
+                "_svedos_welcome": True,
+            }
+        ],
         "attachedmetrics": [],
         "old_spectrum": None,
         "old_frequencies": None,
@@ -73,6 +81,8 @@ def _start_new_session():
         "pendingai_request": False,
         "pendingai_payload": None,
         "pendingai_error": None,
+        "pending_chat_attachments": [],
+        "pending_chat_attachment_drafts": [],
         "onboarding_action": None,
         "sessionto_manage": None,
         "session_delete_confirmation_id": None,
@@ -87,10 +97,16 @@ def _start_new_session():
         "file_refs": {},
         "file_metadata": [],
         "analysis_data": None,
+        "attachment_analysis_profiles": {},
+        "active_attachment_ids": [],
         "context_summary": "",
         "context_summary_message_count": 0,
         "audio_runtime_cache": {},
         "audio_temp_dir": None,
+        "intent_memory": {},
+        "file_roles": {},
+        "attachment_registry": [],
+        "pending_chat_attachments": [],
     }
     for key, value in defaults.items():
         st.session_state[key] = (

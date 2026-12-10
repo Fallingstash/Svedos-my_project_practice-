@@ -9,11 +9,75 @@ from utils.config import (
     RATE_LIMIT_MESSAGE,
     get_message_limit,
 )
+from utils.audioutils import ANALYSIS_ALGORITHM_VERSION
+from utils.attachment_registry import (
+    analysis_status_for_attachment,
+    normalize_role,
+)
 from utils.metric_attachments import build_metric_attachment_snapshot
 
 
 REQUEST_MARKER = "_svedos_ai_request"
 logger = logging.getLogger(__name__)
+
+
+def _active_analysis_snapshot(state):
+    active_ids = state.get("active_attachment_ids", [])
+    if not isinstance(active_ids, list):
+        return []
+
+    registry = state.get("attachment_registry", [])
+    registry_by_id = {
+        attachment.get("file_id"): attachment
+        for attachment in registry
+        if isinstance(attachment, dict) and attachment.get("file_id")
+    }
+    profiles = state.get("attachment_analysis_profiles", {})
+    if not isinstance(profiles, dict):
+        profiles = {}
+
+    snapshot = []
+    seen_ids = set()
+    for file_id in active_ids:
+        if not file_id or file_id in seen_ids:
+            continue
+        seen_ids.add(file_id)
+        attachment = registry_by_id.get(file_id)
+        if attachment is None:
+            continue
+
+        role = normalize_role(attachment.get("role"))
+        saved_profile = profiles.get(file_id)
+        if (
+            isinstance(saved_profile, dict)
+            and saved_profile.get("file_id") == file_id
+            and normalize_role(saved_profile.get("role")) == role
+            and saved_profile.get("sha256") == attachment.get("sha256")
+            and saved_profile.get("algorithm_version")
+            == ANALYSIS_ALGORITHM_VERSION
+            and saved_profile.get("status") in {"completed", "failed"}
+        ):
+            profile = deepcopy(saved_profile)
+        else:
+            profile = None
+
+        snapshot.append(
+            {
+                "file_id": file_id,
+                "name": attachment.get("name"),
+                "role": role,
+                "sha256": attachment.get("sha256"),
+                "object_key": attachment.get("object_key"),
+                "upload_status": attachment.get("upload_status"),
+                "analysis_status": analysis_status_for_attachment(
+                    attachment,
+                    profiles,
+                    ANALYSIS_ALGORITHM_VERSION,
+                ),
+                "analysis_profile": profile,
+            }
+        )
+    return snapshot
 
 
 def _request_payload(state, marker):
@@ -32,6 +96,9 @@ def _request_payload(state, marker):
         "error_category": marker.get("error_category"),
         "attached_metrics_snapshot": deepcopy(
             marker.get("attached_metrics_snapshot", {})
+        ),
+        "attachments_snapshot": deepcopy(
+            marker.get("attachments_snapshot", [])
         ),
     }
 
@@ -85,6 +152,9 @@ def queue_ai_request(
     previous_track_path=None,
     new_version=False,
     attached_metrics_snapshot=None,
+    attachments_snapshot=None,
+    request_id=None,
+    existing_message_id=None,
 ):
     if state.get("readonly_mode", False):
         state["pendingai_error"] = (
@@ -145,7 +215,7 @@ def queue_ai_request(
         state["view_mode"] = "chat"
         return False
 
-    request_id = str(uuid4())
+    request_id = request_id or str(uuid4())
     session_id = state.get("session_id")
     marker = {
         "id": request_id,
@@ -158,18 +228,38 @@ def queue_ai_request(
         "attached_metrics_snapshot": deepcopy(
             attached_metrics_snapshot or {}
         ),
+        "attachments_snapshot": deepcopy(
+            attachments_snapshot or []
+        ),
     }
     if kind != "consolidation":
-        chat_history.append(
-            {
-                "role": "user",
-                "content": question,
-                REQUEST_MARKER: marker,
-                "_svedos_attached_metrics": deepcopy(
-                    marker["attached_metrics_snapshot"]
-                ),
-            }
+        existing_message = next(
+            (
+                message
+                for message in chat_history
+                if (
+                    isinstance(message.get(REQUEST_MARKER), dict)
+                    and message[REQUEST_MARKER].get("id")
+                    == existing_message_id
+                )
+            ),
+            None,
         )
+        message_data = {
+            "role": "user",
+            "content": question,
+            REQUEST_MARKER: marker,
+            "_svedos_attached_metrics": deepcopy(
+                marker["attached_metrics_snapshot"]
+            ),
+            "_svedos_attachments": deepcopy(
+                marker["attachments_snapshot"]
+            ),
+        }
+        if existing_message is not None:
+            existing_message.update(message_data)
+        else:
+            chat_history.append(message_data)
     else:
         chat_history.append(
             {
@@ -208,6 +298,9 @@ def queue_ai_request(
             "attached_metrics_snapshot": deepcopy(
                 marker["attached_metrics_snapshot"]
             ),
+            "attachments_snapshot": deepcopy(
+                marker["attachments_snapshot"]
+            ),
             "error_category": "session_persist_failed",
         }
         state["pendingai_request"] = False
@@ -231,6 +324,9 @@ def queue_ai_request(
         "attached_metrics_snapshot": deepcopy(
             marker["attached_metrics_snapshot"]
         ),
+        "attachments_snapshot": deepcopy(
+            marker["attachments_snapshot"]
+        ),
     }
     state["pendingai_request"] = True
     state["pendingai_error"] = None
@@ -248,6 +344,9 @@ def queue_chat_request(
     user_id,
     ip_address,
     dsp_context,
+    attachments_snapshot=None,
+    request_id=None,
+    existing_message_id=None,
 ):
     snapshot = build_metric_attachment_snapshot(
         dsp_context,
@@ -262,6 +361,9 @@ def queue_chat_request(
         user_id,
         ip_address,
         attached_metrics_snapshot=snapshot,
+        attachments_snapshot=attachments_snapshot,
+        request_id=request_id,
+        existing_message_id=existing_message_id,
     )
     if queued:
         state["attachedmetrics"] = []
@@ -501,18 +603,40 @@ def complete_pending_ai_request(state, chat_history, payload, answer):
         raise ValueError("AI-запрос больше не связан с текущей историей.")
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("AI вернул пустой ответ; запрос нельзя завершить.")
-    if not any(
-        message.get("role") == "assistant"
-        and message.get("_svedos_request_id") == request_id
-        for message in chat_history
-    ):
-        chat_history.append(
-            {
-                "role": "assistant",
-                "content": answer,
-                "_svedos_request_id": request_id,
-            }
-        )
+    assistant_message = next(
+        (
+            message
+            for message in chat_history
+            if message.get("role") == "assistant"
+            and message.get("_svedos_request_id") == request_id
+        ),
+        None,
+    )
+    if assistant_message is None:
+        assistant_message = {
+            "role": "assistant",
+            "content": answer,
+            "_svedos_request_id": request_id,
+        }
+        chat_history.append(assistant_message)
+    if marker.get("kind") in {"chat", "settings"}:
+        analysis_snapshot = _active_analysis_snapshot(state)
+        assistant_message["_svedos_analysis_snapshot"] = analysis_snapshot
+        assistant_message["_svedos_analysis_file_ids"] = [
+            attachment["file_id"]
+            for attachment in analysis_snapshot
+        ]
+        if analysis_snapshot:
+            analysis_data = state.get("analysis_data")
+            previous_master = (
+                analysis_data.get("previous_master_profile")
+                if isinstance(analysis_data, dict)
+                else None
+            )
+            if isinstance(previous_master, dict):
+                assistant_message[
+                    "_svedos_analysis_previous_master_profile"
+                ] = deepcopy(previous_master)
     marker["status"] = "completed"
     state["pendingai_request"] = False
     state["pendingai_payload"] = None

@@ -7,6 +7,7 @@ from openai import OpenAIError
 from utils import aiutils
 from utils.aiutils import AIRequestError
 from utils.config import MODEL
+from utils.intent_memory import update_intent_memory
 
 
 class ProviderError(OpenAIError):
@@ -76,6 +77,23 @@ class AIRequestTests(unittest.TestCase):
         self.assertEqual(
             [message["role"] for message in messages].count("system"),
             1,
+        )
+
+    def test_welcome_message_is_not_sent_to_ai_context(self):
+        history = [
+            {
+                "role": "assistant",
+                "content": "Привет! Я Svedos.",
+                "_svedos_welcome": True,
+            },
+            {"role": "assistant", "content": "Предыдущий ответ"},
+        ]
+
+        messages = aiutils.get_chat_messages("system", "question", history)
+
+        self.assertEqual(
+            [message["content"] for message in messages],
+            ["system", "Предыдущий ответ", "question"],
         )
 
     def test_strict_prompt_includes_structured_dsp_metrics_once(self):
@@ -548,6 +566,36 @@ class AIRequestTests(unittest.TestCase):
         self.assertIn("другой вариант", user_prompt)
         self.assertIn("mix.wav", user_prompt)
         self.assertIn('"loudness":-12.4', user_prompt)
+
+    def test_prompt_requires_direction_and_includes_experiment_feedback(self):
+        memory = update_intent_memory({}, "Звук кажется резким")
+        memory = update_intent_memory(
+            memory,
+            "",
+            "В FL Studio уменьши верх на нужном канале и сравни A/B.",
+        )
+        memory = update_intent_memory(
+            memory,
+            "Я попробовал уменьшить верх, стало хуже",
+        )
+
+        system_prompt, user_prompt = aiutils.get_strict_prompt(
+            question="Что попробовать теперь?",
+            genre_name="Рэп",
+            intent_memory=memory,
+        )
+        prompt = system_prompt + user_prompt
+
+        self.assertIn("увеличить, уменьшить, оставить без изменения", prompt)
+        self.assertIn("Mixer", prompt)
+        self.assertIn("Fruity Parametric EQ 2", prompt)
+        self.assertIn("не выдумывай вкладки, кнопки", prompt)
+        self.assertIn("Artistic Exemption", prompt)
+        self.assertIn("Числа задавай только при доказуемом основании", prompt)
+        self.assertIn("диагностическое сравнение без обработки", prompt)
+        self.assertIn('"feedback":"rejected"', user_prompt)
+        self.assertIn("стало хуже", user_prompt)
+        self.assertIn("не представляй невыполненный совет как выполненный", prompt)
 
     def test_truncated_response_uses_fallback_and_never_looks_complete(self):
         state = SessionState(context_summary="", context_summary_message_count=0)
