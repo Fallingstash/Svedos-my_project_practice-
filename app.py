@@ -237,13 +237,13 @@ st.markdown(
             min-height: 0;
             box-sizing: border-box;
             overflow: hidden;
-            padding-top: 48px;
-            padding-bottom: 12px;
+            padding-top: 40px;
+            padding-bottom: 24px;
             padding-left: 1rem;
             padding-right: 1rem;
         }
         [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {
-            height: calc(100dvh - 48px);
+            height: calc(100dvh - 64px);
             min-height: 0;
         }
         [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
@@ -257,6 +257,9 @@ st.markdown(
         }
         [data-testid="stSidebar"] {
             min-width: 260px;
+        }
+        [data-testid="stSidebarUserContent"] {
+            margin-top: -16px;
         }
         [class*="st-key-session_actions_"] [data-testid="stPopoverButton"] {
             justify-content: center;

@@ -178,11 +178,17 @@ class AnalysisContextTests(unittest.TestCase):
             _chat_history_container_key("session-1"),
         )
 
-    def test_chat_renderer_does_not_issue_programmatic_scroll_commands(self):
-        source = Path(chat_view.__file__).read_text(encoding="utf-8")
+    def test_application_does_not_issue_programmatic_scroll_commands(self):
+        source_paths = (
+            Path(chat_view.__file__),
+            Path(chat_view.__file__).parents[1] / "app.py",
+        )
 
-        for scroll_command in ("scrollIntoView", "scrollTo", "scrollTop"):
-            self.assertNotIn(scroll_command, source)
+        for source_path in source_paths:
+            source = source_path.read_text(encoding="utf-8")
+            for scroll_command in ("scrollIntoView", "scrollTo", "scrollTop"):
+                with self.subTest(path=source_path.name, command=scroll_command):
+                    self.assertNotIn(scroll_command, source)
 
 
 class PendingRequestViewTests(unittest.TestCase):
@@ -349,10 +355,45 @@ class PendingRequestViewTests(unittest.TestCase):
             chat_upload_generation=0,
         )
         events = []
+        active_containers = []
+        container_options = []
         chat_input_value = SimpleNamespace(
             text="Проверь этот микс",
             files=[SimpleNamespace(name="mix.wav")],
         )
+
+        class TrackingContainer:
+            def __init__(self, name):
+                self.name = name
+
+            def __enter__(self):
+                active_containers.append(self.name)
+                return self
+
+            def __exit__(self, *_args):
+                active_containers.pop()
+
+        def create_container(*_args, **kwargs):
+            container_options.append(kwargs)
+            name = (
+                "history"
+                if kwargs.get("height") == 820
+                else "composer"
+            )
+            return TrackingContainer(name)
+
+        def create_placeholder():
+            parent = active_containers[-1] if active_containers else None
+            events.append(f"placeholder:{parent}")
+            return SimpleNamespace(
+                container=lambda: TrackingContainer(parent)
+            )
+
+        def render_message(role):
+            parent = active_containers[-1] if active_containers else None
+            events.append(f"message:{role}:in:{parent}")
+            return nullcontext()
+
         columns = [
             SimpleNamespace(
                 button=lambda *args, **kwargs: (
@@ -371,12 +412,12 @@ class PendingRequestViewTests(unittest.TestCase):
         ), patch.object(
             chat_view.st, "button", return_value=False
         ), patch.object(
-            chat_view.st, "container", return_value=nullcontext()
+            chat_view.st, "container", side_effect=create_container
+        ), patch.object(
+            chat_view.st, "empty", side_effect=create_placeholder
         ), patch.object(
             chat_view.st, "chat_message",
-            side_effect=lambda role: (
-                events.append(f"message:{role}") or nullcontext()
-            ),
+            side_effect=render_message,
         ), patch.object(
             chat_view.st, "write"
         ), patch.object(
@@ -403,7 +444,17 @@ class PendingRequestViewTests(unittest.TestCase):
             draft["_svedos_attachments"][0]["name"],
             "mix.wav",
         )
-        self.assertLess(events.index("composer"), events.index("message:user"))
+        self.assertIn("placeholder:history", events)
+        self.assertIn("message:user:in:history", events)
+        history_options = next(
+            options for options in container_options
+            if options.get("height") == 820
+        )
+        self.assertFalse(history_options["autoscroll"])
+        self.assertLess(
+            events.index("composer"),
+            events.index("message:user:in:history"),
+        )
         self.assertLess(events.index("composer"), events.index("consolidate"))
         self.assertLess(events.index("consolidate"), events.index("limit"))
 

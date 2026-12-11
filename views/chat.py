@@ -487,6 +487,7 @@ def render_chat(
     chat_box = st.container(
         height=820,
         key=_chat_history_container_key(session_id),
+        autoscroll=False,
     )
     with chat_box:
         for message in chat_history:
@@ -588,7 +589,7 @@ def render_chat(
                     st.caption(
                         "Запрос сохранён в истории, но не отправлен повторно."
                     )
-    draft_message_placeholder = st.empty()
+        draft_message_placeholder = st.empty()
     record_timing("chat_history_render", history_started_at)
 
     if st.session_state.pendingai_request:
