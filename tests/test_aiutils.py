@@ -149,6 +149,35 @@ class AIRequestTests(unittest.TestCase):
         self.assertIn("один главный следующий эксперимент", system_prompt)
         self.assertIn("уже испробованный или отвергнутый совет", system_prompt)
 
+    def test_prompt_guides_exploration_when_user_cannot_name_a_problem(self):
+        state = SessionState(attachedmetrics=[])
+        with patch.object(aiutils.st, "session_state", state):
+            system_prompt, user_prompt = aiutils.get_strict_prompt(
+                question="Не могу сформулировать, что не так",
+                genre_name="Рэп",
+                structured_metrics={"sources": {}},
+                has_prior_assistant=True,
+            )
+
+        self.assertIn("помоги ему исследовать звук", system_prompt)
+        self.assertIn("историю диалога", system_prompt)
+        self.assertIn("назначенные ролям аудиофайлы", system_prompt)
+        self.assertIn("затем задай один", system_prompt)
+        self.assertIn("не делай вид", system_prompt)
+        self.assertIn("Отделяй то, что сообщил пользователь", system_prompt)
+        self.assertIn("не требуй сформулировать причину", system_prompt)
+        self.assertIn("Задай один короткий вопрос", system_prompt)
+        self.assertIn("и не задавай", system_prompt)
+        self.assertIn("не задавай вопрос", system_prompt)
+        self.assertIn("«что именно не так?»", system_prompt)
+        self.assertIn("не повторяй тот же вопрос", system_prompt)
+        self.assertIn("Не задавай абстрактный вопрос", system_prompt)
+        self.assertIn("Вместо этого предложи одно конкретное", system_prompt)
+        self.assertIn("не назначай технические", system_prompt)
+        self.assertIn("не перечисляй инструменты даже как примеры", system_prompt)
+        self.assertIn("не здоровайся заново", system_prompt)
+        self.assertIn("Не могу сформулировать, что не так", user_prompt)
+
     def test_abandoned_request_remains_saved_but_is_excluded_from_ai_context(self):
         state = SessionState(context_summary="", context_summary_message_count=0)
         history = [

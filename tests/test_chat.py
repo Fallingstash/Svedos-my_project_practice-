@@ -191,6 +191,80 @@ class AnalysisContextTests(unittest.TestCase):
                     self.assertNotIn(scroll_command, source)
 
 
+class ChatSubmissionTests(unittest.TestCase):
+    class SessionState(dict):
+        pass
+
+    def test_submit_callback_preserves_message_and_suppresses_duplicate_event(self):
+        state = self.SessionState(
+            session_id="session-1",
+            chat_composer_2=SimpleNamespace(
+                text="Первая строка\nВторая строка",
+                files=[SimpleNamespace(name="mix.wav")],
+            ),
+        )
+
+        with patch.object(chat_view.st, "session_state", state):
+            chat_view._capture_chat_submission("chat_composer_2")
+            first_submission = state["pending_chat_submission"]
+            request_id = first_submission["request_id"]
+
+            state["chat_composer_2"] = None
+            chat_view._capture_chat_submission("chat_composer_2")
+
+        self.assertEqual(
+            first_submission["question"],
+            "Первая строка\nВторая строка",
+        )
+        self.assertEqual(
+            first_submission["attachments"][0].name,
+            "mix.wav",
+        )
+        self.assertEqual(
+            state["pending_chat_submission"]["request_id"],
+            request_id,
+        )
+        self.assertEqual(
+            state["pending_chat_submission"]["status"],
+            "captured",
+        )
+
+    def test_falsy_chat_input_value_is_not_mistaken_for_no_submission(self):
+        class FalsyChatInput:
+            text = "Проверь читаемость вокала"
+            files = []
+
+            def __bool__(self):
+                return False
+
+        state = self.SessionState()
+
+        self.assertFalse(bool(FalsyChatInput()))
+        self.assertTrue(
+            chat_view._store_chat_submission(
+                state,
+                FalsyChatInput(),
+                "session-1",
+            )
+        )
+        self.assertEqual(
+            state["pending_chat_submission"]["question"],
+            "Проверь читаемость вокала",
+        )
+
+    def test_empty_submission_does_not_create_a_chat_message(self):
+        state = self.SessionState()
+
+        self.assertFalse(
+            chat_view._store_chat_submission(
+                state,
+                SimpleNamespace(text="  ", files=[]),
+                "session-1",
+            )
+        )
+        self.assertNotIn("pending_chat_submission", state)
+
+
 class PendingRequestViewTests(unittest.TestCase):
     class SessionState(dict):
         def __getattr__(self, key):
@@ -277,10 +351,16 @@ class PendingRequestViewTests(unittest.TestCase):
             )
         )
         events = []
+        chat_input_options = []
 
         def chat_message(role):
             events.append(f"rendered_{role}")
             return nullcontext()
+
+        def render_chat_input(*_args, **kwargs):
+            events.append("composer_rendered")
+            chat_input_options.append(kwargs)
+            return None
 
         def generate(_):
             events.append("generation_started")
@@ -310,7 +390,7 @@ class PendingRequestViewTests(unittest.TestCase):
         ), patch.object(
             chat_view.st,
             "chat_input",
-            return_value=None,
+            side_effect=render_chat_input,
         ), patch.object(
             chat_view.st,
             "spinner",
@@ -334,6 +414,11 @@ class PendingRequestViewTests(unittest.TestCase):
             events.index("rendered_user"),
             events.index("generation_started"),
         )
+        self.assertLess(
+            events.index("composer_rendered"),
+            events.index("generation_started"),
+        )
+        self.assertTrue(chat_input_options[0]["disabled"])
         self.assertEqual(
             state["chat_history"][0]["content"],
             "Первый onboarding вопрос",
@@ -357,10 +442,12 @@ class PendingRequestViewTests(unittest.TestCase):
         events = []
         active_containers = []
         container_options = []
+        chat_input_options = []
         chat_input_value = SimpleNamespace(
             text="Проверь этот микс",
             files=[SimpleNamespace(name="mix.wav")],
         )
+        chat_input_values = [chat_input_value, None]
 
         class TrackingContainer:
             def __init__(self, name):
@@ -423,7 +510,9 @@ class PendingRequestViewTests(unittest.TestCase):
         ), patch.object(
             chat_view.st, "chat_input",
             side_effect=lambda *args, **kwargs: (
-                events.append("composer") or chat_input_value
+                events.append("composer")
+                or chat_input_options.append(kwargs)
+                or chat_input_values.pop(0)
             ),
         ), patch.object(
             chat_view.st, "columns", return_value=columns
@@ -434,8 +523,16 @@ class PendingRequestViewTests(unittest.TestCase):
                 session_id="session-1",
                 show_analysis_context=False,
             )
+            repeated_result = chat_view.render_chat(
+                state["chat_history"],
+                "Рэп",
+                session_id="session-1",
+                show_analysis_context=False,
+            )
 
         self.assertEqual(result["action"], "send")
+        self.assertEqual(repeated_result["request_id"], result["request_id"])
+        self.assertTrue(chat_input_options[1]["disabled"])
         self.assertEqual(len(state["chat_history"]), 1)
         draft = state["chat_history"][0]
         self.assertEqual(draft["content"], "Проверь этот микс")
@@ -457,6 +554,14 @@ class PendingRequestViewTests(unittest.TestCase):
         )
         self.assertLess(events.index("composer"), events.index("consolidate"))
         self.assertLess(events.index("consolidate"), events.index("limit"))
+        self.assertIs(
+            chat_input_options[0]["on_submit"],
+            chat_view._capture_chat_submission,
+        )
+        self.assertEqual(
+            chat_input_options[0]["args"],
+            ("chat_composer_0",),
+        )
 
     def test_turn_analytics_follow_assistant_response_and_debug_is_hidden(self):
         state = self.SessionState(

@@ -53,6 +53,59 @@ def ensure_new_session_welcome(
     return False
 
 
+def _store_chat_submission(session_state, chat_input, session_id):
+    if chat_input is None:
+        return False
+    current = session_state.get("pending_chat_submission")
+    if isinstance(current, dict) and current.get("status") in {
+        "captured",
+        "dispatching",
+    }:
+        return False
+
+    if isinstance(chat_input, str):
+        user_question = chat_input
+        uploaded_files = []
+    elif isinstance(chat_input, dict):
+        user_question = str(chat_input.get("text") or "")
+        uploaded_files = list(chat_input.get("files") or [])
+    else:
+        user_question = str(getattr(chat_input, "text", "") or "")
+        uploaded_files = list(getattr(chat_input, "files", []) or [])
+    if not user_question.strip() and uploaded_files:
+        user_question = "Проанализируй прикреплённый аудиофайл."
+    if not user_question.strip():
+        return False
+
+    request_id = str(uuid4())
+    session_state["pending_chat_submission"] = {
+        "request_id": request_id,
+        "session_id": session_id,
+        "question": user_question,
+        "attachments": uploaded_files,
+        "attachments_snapshot": [
+            {
+                "file_id": str(uuid4()),
+                "name": uploaded_file.name,
+                "role": "unknown",
+                "upload_status": "подготовка",
+                "analysis_status": "ожидает анализа",
+            }
+            for uploaded_file in uploaded_files
+        ],
+        "status": "captured",
+    }
+    return True
+
+
+def _capture_chat_submission(widget_key):
+    _store_chat_submission(
+        st.session_state,
+        st.session_state.get(widget_key),
+        st.session_state.get("session_id"),
+    )
+
+
 def _assistant_analysis_file_ids(message, chat_history):
     analysis_snapshot = message.get("_svedos_analysis_snapshot")
     if isinstance(analysis_snapshot, list):
@@ -592,12 +645,6 @@ def render_chat(
         draft_message_placeholder = st.empty()
     record_timing("chat_history_render", history_started_at)
 
-    if st.session_state.pendingai_request:
-        if process_pending_request is None or save_history is None:
-            st.error("Для обработки ожидающего запроса не настроен обработчик ИИ.")
-            return None
-        _process_pending_request(chat_history, process_pending_request, save_history)
-
     controls_started_at = time.perf_counter()
     attached_metrics = st.session_state.setdefault("attachedmetrics", [])
     if attached_metrics and not readonly_mode:
@@ -612,17 +659,28 @@ def render_chat(
                 attached_metrics.remove(metric_name)
                 st.rerun()
 
+    chat_input_key = (
+        f"chat_composer_{st.session_state.get('chat_upload_generation', 0)}"
+    )
+    pending_submission = st.session_state.get("pending_chat_submission")
+    submission_in_flight = (
+        isinstance(pending_submission, dict)
+        and pending_submission.get("status") in {"captured", "dispatching"}
+    )
     with st.container(key="svedos_composer"):
         chat_input = st.chat_input(
             "Опиши звучание, проблему или то, что хочешь попробовать...",
             max_chars=MAX_CHAT_MESSAGE_CHARS,
             accept_file="multiple",
             file_type=["wav", "mp3", "flac", "m4a", "ogg", "aac"],
-            key=f"chat_composer_{st.session_state.get('chat_upload_generation', 0)}",
+            key=chat_input_key,
+            on_submit=_capture_chat_submission,
+            args=(chat_input_key,),
             disabled=(
                 message_limit_reached
                 or readonly_mode
                 or bool(st.session_state.get("pendingai_payload"))
+                or submission_in_flight
             ),
         )
         action_col, limit_col = st.columns([1, 2])
@@ -642,31 +700,28 @@ def render_chat(
         )
 
     record_timing("chat_controls_render", controls_started_at)
+    if st.session_state.pendingai_request:
+        if process_pending_request is None or save_history is None:
+            st.error("Для обработки ожидающего запроса не настроен обработчик ИИ.")
+            return None
+        _process_pending_request(chat_history, process_pending_request, save_history)
+
     if consolidate_clicked:
         return {"action": "consolidate"}
-    if chat_input:
-        if isinstance(chat_input, str):
-            user_question = chat_input
-            uploaded_files = []
-        elif isinstance(chat_input, dict):
-            user_question = str(chat_input.get("text") or "")
-            uploaded_files = list(chat_input.get("files") or [])
-        else:
-            user_question = str(getattr(chat_input, "text", "") or "")
-            uploaded_files = list(getattr(chat_input, "files", []) or [])
-        if not user_question.strip() and uploaded_files:
-            user_question = "Проанализируй прикреплённый аудиофайл."
-        request_id = str(uuid4())
-        attachment_drafts = [
-            {
-                "file_id": str(uuid4()),
-                "name": uploaded_file.name,
-                "role": "unknown",
-                "upload_status": "подготовка",
-                "analysis_status": "ожидает анализа",
-            }
-            for uploaded_file in uploaded_files
-        ]
+    _store_chat_submission(
+        st.session_state,
+        chat_input,
+        session_id,
+    )
+    submission = st.session_state.get("pending_chat_submission")
+    if (
+        isinstance(submission, dict)
+        and submission.get("status") in {"captured", "dispatching"}
+    ):
+        user_question = submission["question"]
+        uploaded_files = submission["attachments"]
+        attachment_drafts = submission["attachments_snapshot"]
+        request_id = submission["request_id"]
         draft_message = {
             "role": "user",
             "content": user_question,
@@ -681,19 +736,30 @@ def render_chat(
             },
             "_svedos_attachments": attachment_drafts,
         }
-        chat_history.append(draft_message)
-        with draft_message_placeholder.container():
-            with st.chat_message("user"):
-                st.write(user_question)
-                for attachment in attachment_drafts:
-                    st.caption(
-                        f"📎 {attachment['name']} · загрузка..."
-                    )
-                st.caption("Сообщение отправлено · готовлю анализ")
+        existing_draft = next(
+            (
+                message
+                for message in chat_history
+                if isinstance(message.get(REQUEST_MARKER), dict)
+                and message[REQUEST_MARKER].get("id") == request_id
+            ),
+            None,
+        )
+        if existing_draft is None:
+            chat_history.append(draft_message)
+            with draft_message_placeholder.container():
+                with st.chat_message("user"):
+                    st.write(user_question)
+                    for attachment in attachment_drafts:
+                        st.caption(
+                            f"📎 {attachment['name']} · загрузка..."
+                        )
+                    st.caption("Сообщение отправлено · готовлю анализ")
+        submission["status"] = "dispatching"
         return {
             "action": "send",
             "question": user_question,
-            "attachments": uploaded_files or [],
+            "attachments": uploaded_files,
             "request_id": request_id,
             "attachments_snapshot": attachment_drafts,
         }

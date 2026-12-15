@@ -131,6 +131,7 @@ SESSION_DEFAULTS = {
     "pendingai_request": False,
     "pendingai_payload": None,
     "pendingai_error": None,
+    "pending_chat_submission": None,
     "onboarding_action": None,
     "chat_upload_generation": 0,
     "session_delete_confirmation_id": None,
@@ -1082,6 +1083,7 @@ def _restore_session(session, readonly=False, share_token=None):
     )
     st.session_state.pending_chat_attachments = []
     st.session_state.pending_chat_attachment_drafts = []
+    st.session_state.pending_chat_submission = None
     st.session_state.file_roles = {
         item.get("object_key"): item.get("role")
         for item in session.get("file_metadata", [])
@@ -1733,8 +1735,17 @@ def process_pending_ai_request(payload):
             question=payload["question"],
             genre_name=st.session_state.genre,
             analysis_context=(
-                "Аудиофайл пока не прикреплён. Дай понятный следующий шаг "
-                "и объясни, какой минимальный аудиоматериал нужен."
+                "Аудиофайл и измерения пока не переданы. Если пользователь "
+                "описывает неопределённую проблему, опирайся на историю и "
+                "предложи одно конкретное наблюдение при обычном прослушивании: "
+                "есть ли момент, который сам привлекает внимание или хочется "
+                "переслушать. Не выдумывай причину, не задавай абстрактный "
+                "вопрос про общее ощущение, не назначай обработку и не требуй "
+                "файл как условие продолжения. Если пользователь уже сообщил "
+                "наблюдение, продолжи именно его. Если он не смог ответить на "
+                "предыдущий вопрос, не повторяй его и не предлагай фильтр, EQ, "
+                "solo/mute или A/B. Не перечисляй инструменты даже как "
+                "примеры; ответ «пока не знаю» допустим."
             ),
             analysis_mode="master",
             vibe_description=st.session_state.vibe_description,
@@ -1945,6 +1956,12 @@ def queue_chat_result(chat_result, dsp_context=None):
     session_state = st.session_state
     request_id = chat_result["request_id"]
     question = chat_result["question"]
+    pending_payload = session_state.get("pendingai_payload")
+    if (
+        isinstance(pending_payload, dict)
+        and pending_payload.get("request_id") == request_id
+    ):
+        return pending_payload.get("error_category") != "session_persist_failed"
     session_already_persisted = bool(session_state.get("session_id"))
     draft = next(
         (
@@ -2053,6 +2070,15 @@ def queue_chat_result(chat_result, dsp_context=None):
     )
     session_state.pending_chat_attachments = []
     session_state.pending_chat_attachment_drafts = []
+    pending_submission = session_state.get("pending_chat_submission")
+    if (
+        isinstance(pending_submission, dict)
+        and pending_submission.get("request_id") == request_id
+    ):
+        if queued:
+            session_state.pending_chat_submission = None
+        else:
+            pending_submission["status"] = "failed"
     if not queued:
         draft["_svedos_ai_request"]["status"] = "failed"
         draft["_svedos_ai_request"]["error"] = (
