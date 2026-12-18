@@ -89,10 +89,10 @@ class AnalysisContextTests(unittest.TestCase):
         history = []
 
         self.assertTrue(
-            ensure_new_session_welcome(history, True, "Привет! Я Svedos.")
+            ensure_new_session_welcome(history, True, "Привет! Я OwnFlow.")
         )
         self.assertFalse(
-            ensure_new_session_welcome(history, True, "Привет! Я Svedos.")
+            ensure_new_session_welcome(history, True, "Привет! Я OwnFlow.")
         )
 
         self.assertEqual(len(history), 1)
@@ -149,7 +149,7 @@ class AnalysisContextTests(unittest.TestCase):
     def test_welcome_does_not_count_as_chat_content_for_consolidation(self):
         welcome = {
             "role": "assistant",
-            "content": "Привет! Я Svedos.",
+            "content": "Привет! Я OwnFlow.",
             "_svedos_welcome": True,
         }
 

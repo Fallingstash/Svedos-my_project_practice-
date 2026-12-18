@@ -7,8 +7,8 @@ MODEL_FALLBACKS = [
     "liquid/lfm-3-1.7b:free",
     "openrouter/free",
 ]
-SVEDOS_WELCOME_MESSAGE = (
-    "Привет! Я Svedos.\n\n"
+OWNFLOW_WELCOME_MESSAGE = (
+    "Привет! Я OwnFlow.\n\n"
     "Я твой музыкальный помощник. Помогу разобраться в звучании, "
     "воплотить задумку и найти конкретные действия в DAW.\n\n"
     "Можешь загрузить свой трек, добавить референс или просто рассказать, "

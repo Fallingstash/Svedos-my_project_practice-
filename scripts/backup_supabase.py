@@ -328,7 +328,7 @@ def create_backup(output_directory):
 
     project_url = project_url.rstrip("/")
     backup_name = datetime.now(timezone.utc).strftime(
-        "svedos-%Y%m%dT%H%M%SZ"
+        "ownflow-%Y%m%dT%H%M%SZ"
     )
     backup_directory = output_directory / backup_name
     backup_directory.mkdir(parents=True, exist_ok=False)
@@ -349,7 +349,7 @@ def create_backup(output_directory):
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Создать резервную копию PostgreSQL и Storage Svedos или "
+            "Создать резервную копию PostgreSQL и Storage OwnFlow или "
             "восстановить её в пустой проект."
         )
     )

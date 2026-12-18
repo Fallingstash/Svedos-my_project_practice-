@@ -83,7 +83,7 @@ class AIRequestTests(unittest.TestCase):
         history = [
             {
                 "role": "assistant",
-                "content": "Привет! Я Svedos.",
+                "content": "Привет! Я OwnFlow.",
                 "_svedos_welcome": True,
             },
             {"role": "assistant", "content": "Предыдущий ответ"},

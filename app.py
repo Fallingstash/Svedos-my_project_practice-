@@ -16,7 +16,7 @@ from utils.config import (
     MAX_UPLOAD_SIZE_BYTES,
     SUPPORTED_AUDIO_EXTENSIONS,
     UPLOAD_TOO_LARGE_MESSAGE,
-    SVEDOS_WELCOME_MESSAGE,
+    OWNFLOW_WELCOME_MESSAGE,
 )
 from utils.aiutils import (
     AIRequestError,
@@ -102,7 +102,7 @@ from views.sidebar import render_sidebar
 
 
 logger = logging.getLogger(__name__)
-st.set_page_config(page_title="Svedos", layout="wide")
+st.set_page_config(page_title="OwnFlow", layout="wide")
 
 SESSION_DEFAULTS = {
     "analyzed": False,
@@ -290,17 +290,17 @@ st.markdown(
             font-size: 1.25rem;
             line-height: 1.35;
         }
-        .st-key-svedos_composer {
+        .st-key-ownflow_composer {
             width: 100%;
             max-width: 1200px;
             margin-left: auto;
             margin-right: auto;
         }
-        .st-key-svedos_composer [data-testid="stChatInput"] {
+        .st-key-ownflow_composer [data-testid="stChatInput"] {
             width: 100%;
             max-width: 100%;
         }
-        .st-key-svedos_composer [data-testid="stHorizontalBlock"] {
+        .st-key-ownflow_composer [data-testid="stHorizontalBlock"] {
             align-items: center;
         }
         [data-testid="stChatMessage"] {
@@ -327,7 +327,7 @@ st.markdown(
             [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_history_"]) {
                 height: min(840px, max(0px, calc(100dvh - 260px))) !important;
             }
-            .st-key-svedos_composer {
+            .st-key-ownflow_composer {
                 max-width: 100%;
             }
             [data-testid="stChatMessage"] {
@@ -2111,7 +2111,7 @@ def _process_staged_onboarding_action():
         st.session_state.chat_history = [
             {
                 "role": "assistant",
-                "content": SVEDOS_WELCOME_MESSAGE,
+                "content": OWNFLOW_WELCOME_MESSAGE,
                 "_svedos_welcome": True,
             }
         ]

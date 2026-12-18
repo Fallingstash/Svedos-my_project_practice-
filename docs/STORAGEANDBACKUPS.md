@@ -1,8 +1,8 @@
-# Хранение данных и резервные копии Svedos
+# Хранение данных и резервные копии OwnFlow
 
 ## Где находятся данные
 
-Svedos использует один backend за раз:
+OwnFlow использует один backend за раз:
 
 - **Локальная разработка:** SQLite в `history/svedos.db`, аудио в
   `history/<session-id>/`. Каталог можно перенести через `SVEDOS_DATA_DIR`.
@@ -91,7 +91,7 @@ Supabase; проверка приложения сообщит о пропуще
 ## Резервное копирование
 
 В Supabase БД и объекты Storage — отдельные виды данных. Копии PostgreSQL
-недостаточно для восстановления аудио; поэтому скрипт Svedos сохраняет оба
+недостаточно для восстановления аудио; поэтому скрипт OwnFlow сохраняет оба
 вида данных. Архив базы формируется `pg_dump` в custom-формате, аудио
 экспортируется с сохранением object key в каталоге `audio/`. Ключи подключения
 и API-ключи в каталог резервной копии не записываются.
@@ -102,10 +102,10 @@ Supabase; проверка приложения сообщит о пропуще
 в PowerShell выполните:
 
 ```powershell
-python scripts\backup_supabase.py --output-dir "D:\SvedosBackups"
+python scripts\backup_supabase.py --output-dir "D:\OwnFlowBackups"
 ```
 
-Скрипт создаёт новый каталог `svedos-<UTC-время>` с `database.dump` и
+Скрипт создаёт новый каталог `ownflow-<UTC-время>` с `database.dump` и
 `audio/`. Каталог содержит персональные диалоги и исходные аудиофайлы:
 ограничьте к нему доступ, храните отдельную копию на защищённом носителе и
 проверьте размер файлов. Если экспорт прервался, скрипт завершится ошибкой:
@@ -120,7 +120,7 @@ client tools и настройте переменные `SUPABASEDBURL`, `SUPABA
 `SUPABASESERVICEROLE_KEY` для целевого проекта. Затем выполните:
 
 ```powershell
-python scripts\backup_supabase.py --restore-from "D:\SvedosBackups\svedos-YYYYMMDDTHHMMSSZ"
+python scripts\backup_supabase.py --restore-from "D:\OwnFlowBackups\ownflow-YYYYMMDDTHHMMSSZ"
 ```
 
 Команда восстанавливает публичную схему PostgreSQL, создаёт приватный bucket

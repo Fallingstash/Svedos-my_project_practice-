@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from functools import wraps
 
 
-logger = logging.getLogger("svedos.timing")
+logger = logging.getLogger("ownflow.timing")
 logger.setLevel(logging.INFO)
 if not logger.handlers:
     handler = logging.StreamHandler()
@@ -18,7 +18,7 @@ logger.propagate = False
 def record_timing(stage, started_at):
     duration_ms = (time.perf_counter() - started_at) * 1000
     logger.info(
-        "svedos_timing stage=%s duration_ms=%.2f",
+        "ownflow_timing stage=%s duration_ms=%.2f",
         stage,
         duration_ms,
     )
@@ -27,7 +27,7 @@ def record_timing(stage, started_at):
 
 def record_timing_event(stage, event):
     logger.info(
-        "svedos_timing stage=%s event=%s",
+        "ownflow_timing stage=%s event=%s",
         stage,
         event,
     )

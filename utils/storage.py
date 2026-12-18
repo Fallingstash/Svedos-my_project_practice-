@@ -322,11 +322,11 @@ def validate_backend_ready():
         }
         if tables.keys() != expected_tables:
             raise AudioStorageError(
-                "Схема Supabase неполна. Примените все SQL-миграции Svedos."
+                "Схема Supabase неполна. Примените все SQL-миграции OwnFlow."
             )
         if not all(tables.values()):
             raise AudioStorageError(
-                "Включите Row Level Security для таблиц Svedos "
+                "Включите Row Level Security для таблиц OwnFlow "
                 "и примените актуальные SQL-миграции."
             )
     except AudioStorageError:
@@ -334,7 +334,7 @@ def validate_backend_ready():
     except Exception as error:
         raise AudioStorageError(
             "Supabase подключён, но требуемая схема недоступна. "
-            "Примените все SQL-миграции Svedos."
+            "Примените все SQL-миграции OwnFlow."
         ) from error
     finally:
         store.close()

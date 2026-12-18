@@ -4,7 +4,7 @@ from datetime import datetime
 import streamlit as st
 import streamlit.components.v1 as components
 
-from utils.config import SVEDOS_WELCOME_MESSAGE, get_server_secret
+from utils.config import OWNFLOW_WELCOME_MESSAGE, get_server_secret
 from utils.session_store import (
     create_share_token,
     delete_session,
@@ -57,7 +57,7 @@ def _start_new_session():
         "chat_history": [
             {
                 "role": "assistant",
-                "content": SVEDOS_WELCOME_MESSAGE,
+                "content": OWNFLOW_WELCOME_MESSAGE,
                 "_svedos_welcome": True,
             }
         ],

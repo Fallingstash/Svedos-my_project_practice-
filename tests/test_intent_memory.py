@@ -108,7 +108,7 @@ class IntentMemoryTests(unittest.TestCase):
             [
                 {
                     "role": "assistant",
-                    "content": "Привет! Я Svedos. Помогу разобраться в звуке.",
+                    "content": "Привет! Я OwnFlow. Помогу разобраться в звуке.",
                     "_svedos_welcome": True,
                 }
             ]

@@ -9,7 +9,7 @@ from utils.aiutils import AIRequestError
 from utils.config import (
     MAX_CHAT_MESSAGE_CHARS,
     MESSAGE_LIMIT_MESSAGE,
-    SVEDOS_WELCOME_MESSAGE,
+    OWNFLOW_WELCOME_MESSAGE,
     get_message_limit,
 )
 from utils.audioutils import ANALYSIS_ALGORITHM_VERSION
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 def ensure_new_session_welcome(
     chat_history,
     is_new_session,
-    welcome_message=SVEDOS_WELCOME_MESSAGE,
+    welcome_message=OWNFLOW_WELCOME_MESSAGE,
 ):
     if is_new_session and not chat_history:
         chat_history.append(
@@ -436,7 +436,7 @@ def render_chat(
     if "pendingai_payload" not in st.session_state:
         st.session_state.pendingai_payload = None
 
-    st.subheader("Svedos · Музыкальный помощник")
+    st.subheader("OwnFlow · Музыкальный помощник")
     if not chat_history:
         st.caption(
             "Например: «Хочу добиться определённого звучания», "
@@ -667,7 +667,7 @@ def render_chat(
         isinstance(pending_submission, dict)
         and pending_submission.get("status") in {"captured", "dispatching"}
     )
-    with st.container(key="svedos_composer"):
+    with st.container(key="ownflow_composer"):
         chat_input = st.chat_input(
             "Опиши звучание, проблему или то, что хочешь попробовать...",
             max_chars=MAX_CHAT_MESSAGE_CHARS,

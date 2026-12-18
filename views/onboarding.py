@@ -18,7 +18,7 @@ def _show_upload_errors(uploaded_files):
 
 def render_onboarding(segments):
     st.write(
-        "Добро пожаловать в Svedos. Загрузите свой трек, "
+        "Добро пожаловать в OwnFlow. Загрузите свой трек, "
         "чтобы получить советы по сведению от ИИ."
     )
     analysis_mode = st.radio(
