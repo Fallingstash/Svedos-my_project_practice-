@@ -7,7 +7,7 @@ MODEL_FALLBACKS = [
     "liquid/lfm-3-1.7b:free",
     "openrouter/free",
 ]
-OWNFLOW_WELCOME_MESSAGE = (
+SVEDOS_WELCOME_MESSAGE = (
     "Привет! Я OwnFlow.\n\n"
     "Я твой музыкальный помощник. Помогу разобраться в звучании, "
     "воплотить задумку и найти конкретные действия в DAW.\n\n"
@@ -17,6 +17,7 @@ OWNFLOW_WELCOME_MESSAGE = (
     "сделать и как понять, помогло ли изменение.\n\n"
     "С чего начнём?"
 )
+OWNFLOW_WELCOME_MESSAGE = SVEDOS_WELCOME_MESSAGE
 SVEDOS_DEMO_MODE = False
 MAX_AI_TOKENS = 2000
 AI_UNAVAILABLE_MESSAGE = (

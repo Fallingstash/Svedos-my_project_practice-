@@ -16,7 +16,7 @@ from utils.config import (
     MAX_UPLOAD_SIZE_BYTES,
     SUPPORTED_AUDIO_EXTENSIONS,
     UPLOAD_TOO_LARGE_MESSAGE,
-    OWNFLOW_WELCOME_MESSAGE,
+    SVEDOS_WELCOME_MESSAGE,
 )
 from utils.aiutils import (
     AIRequestError,
@@ -2111,7 +2111,7 @@ def _process_staged_onboarding_action():
         st.session_state.chat_history = [
             {
                 "role": "assistant",
-                "content": OWNFLOW_WELCOME_MESSAGE,
+                "content": SVEDOS_WELCOME_MESSAGE,
                 "_svedos_welcome": True,
             }
         ]

@@ -9,7 +9,7 @@ from utils.aiutils import AIRequestError
 from utils.config import (
     MAX_CHAT_MESSAGE_CHARS,
     MESSAGE_LIMIT_MESSAGE,
-    OWNFLOW_WELCOME_MESSAGE,
+    SVEDOS_WELCOME_MESSAGE,
     get_message_limit,
 )
 from utils.audioutils import ANALYSIS_ALGORITHM_VERSION
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 def ensure_new_session_welcome(
     chat_history,
     is_new_session,
-    welcome_message=OWNFLOW_WELCOME_MESSAGE,
+    welcome_message=SVEDOS_WELCOME_MESSAGE,
 ):
     if is_new_session and not chat_history:
         chat_history.append(
